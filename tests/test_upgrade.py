@@ -141,10 +141,9 @@ before = {str(p.relative_to(data)): p.stat().st_size for p in data.rglob("*") if
 # ---------------------------------------------------------------- the new code finds the folder from storage.json
 env = {k: v for k, v in os.environ.items() if not k.startswith("PEAKCUT_") and k not in ("DATABASE_URL",)}
 env.update(PEAKCUT_STORAGE_FILE=str(top / "storage.json"), PEAKCUT_MODELS=os.environ.get("PEAKCUT_MODELS", ""), PYTHONIOENCODING="utf-8")
-r = subprocess.run([sys.executable, "-c", "from studio import config; print(config.DATA_DIR); print(config.ACCOUNTS)"], cwd=ROOT, env=env,
+r = subprocess.run([sys.executable, "-c", "from studio import config; print(config.DATA_DIR)"], cwd=ROOT, env=env,
                    capture_output=True, text=True, encoding="utf-8")
 check("the folder chosen in Settings, Storage is found again (storage.json)", (r.stdout.splitlines() or [""])[0], str(data))
-check("sign-in stays off by default", (r.stdout.splitlines() or ["", ""])[-1], "False")
 
 # ---------------------------------------------------------------- start it, as after git pull
 env.update(PEAKCUT_DATA=str(data), PEAKCUT_PORT=str(PORT), PEAKCUT_HOST="127.0.0.1", PEAKCUT_AUTO_RELOAD="0", PEAKCUT_FETCH_MODEL="0",
@@ -182,9 +181,6 @@ try:
         print(log.read_text(encoding="utf-8", errors="replace")[-3000:])
         sys.exit(1)
 
-    st, me = api("/api/auth/me")
-    me = (me or {}).get("user") or {} if isinstance(me, dict) else {}
-    check("no sign-in: the owner is the same account as before, and admin", (st, me.get("id"), me.get("is_admin")), (200, U, True))
     st, cs = api("/api/creators")
     rows = cs if isinstance(cs, list) else (cs or {}).get("creators", []) if isinstance(cs, dict) else []
     by = {c.get("id"): c for c in rows}

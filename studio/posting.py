@@ -82,10 +82,8 @@ def _when(at) -> float:
     return max(t, time.time())
 
 
-def enqueue(job, clip, account_ids, now=False, at=None, day=None, gap_min=None, cap=None, tiktok=None) -> list:
+def enqueue(job, clip, account_ids, now=False, at=None, day=None, tiktok=None) -> list:
     c = creators.get(job["creator"]) or creators.DEFAULTS
-    gap_min = c["post_gap_min"] if gap_min is None else gap_min    # a campaign's auto-post brings its own spacing
-    cap = c["daily_cap"] if cap is None else cap
     at = None if now or at is None else _when(at)
     tt = accounts.tiktok_choices(tiktok)   # chosen on the posting screen: drafts, or the person's own choices. None: as always
     made = []
@@ -111,7 +109,7 @@ def enqueue(job, clip, account_ids, now=False, at=None, day=None, gap_min=None, 
             if any(p["job"] == job["id"] and p["clip"] == clip["id"] and p["account"] == aid
                    and p["status"] in OPEN + ("posted",) for p in _mine()):
                 continue  # never post the same clip to the same account twice
-            due = time.time() if now else at if at is not None else _next_slot(aid, gap_min, cap)
+            due = time.time() if now else at if at is not None else _next_slot(aid, c["post_gap_min"], c["daily_cap"])
             p = {"id": secrets.token_hex(8), "user": ctx.uid(), "job": job["id"], "clip": clip["id"], "creator": job["creator"],
                  "account": aid, "account_name": acc["name"], "platform": acc["platform"], "status": "scheduled",
                  "due_at": due, "created": time.time(), "title": clip.get("title") or clip.get("hook") or "Clip",
@@ -128,18 +126,7 @@ def enqueue(job, clip, account_ids, now=False, at=None, day=None, gap_min=None, 
 
 
 def on_clip_ready(job, clip):
-    """Called once when a clip first finishes rendering. A clip made for a campaign with auto-post on goes by the
-    campaign's settings (from a video, an upload or a recording alike); otherwise by its streamer's auto-post."""
-    e = creators.campaign(None, job.get("campaign")) if job.get("campaign") else None
-    ap = (e or {}).get("autopost") or {}
-    if e and e.get("ready", True) and ap.get("on") and ap.get("accounts"):
-        if clip.get("score", 0) < ap["min_score"]:
-            return  # includes hand-made clips (score 0): those wait for you to press Post
-        mine = {a["id"] for a in accounts.list_accounts()}
-        made = enqueue(job, clip, [a for a in ap["accounts"] if a in mine], gap_min=ap["gap_min"], cap=ap["cap"])
-        if made and job.get("creator"):
-            creators.log(job["creator"], f"{e['name']}: queued for {len(made)} account(s): {clip.get('title') or clip.get('hook')}")
-        return
+    """Called once when a clip first finishes rendering. It goes by its streamer's auto-post."""
     c = creators.get(job["creator"])
     if not c or not c["autopost"] or not c["accounts"]:
         return
@@ -610,7 +597,7 @@ def overview() -> dict:
             "posted_today": sum(1 for p in ps if p["status"] == "posted" and _day(p["posted_at"]) == today),
             "posted_total": sum(1 for p in ps if p["status"] == "posted"),
             "queued": sum(1 for p in ps if p["status"] in OPEN), "failed": sum(1 for p in ps if p["status"] == "failed"),
-            "views": views, "earnings": round(views / 1000 * c["rate_per_1k"], 2)})
+            "views": views})
     names = {c["id"]: c["name"] for c in all_cs}
     queue = sorted((p for p in _posts if p["status"] in OPEN), key=lambda p: p["due_at"])
     done = sorted((p for p in _posts if p["status"] in ("posted", "failed")), key=lambda p: -(p.get("posted_at") or p["due_at"]))[:15]

@@ -2,9 +2,10 @@
 not cancelled this way (they have Stop)."""
 import os, sys, tempfile
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-cancel-")
-os.environ.update(DATABASE_URL="", PEAKCUT_VERIFY_EMAIL="0")
+os.environ.update(DATABASE_URL="")
 sys.path.insert(0, ".")
-from studio import auth, ctx, db, jobs   # noqa: E402
+from people import person
+from studio import ctx, db, jobs   # noqa: E402
 db.init()
 fails = []
 
@@ -14,7 +15,7 @@ def check(n, got, want=True):
     print(("PASS " if ok else "FAIL ") + n + ("" if ok else f"   got {got!r}")); ok or fails.append(n)
 
 
-u, _ = auth._create("cancel@example.com", "C", password_hash="x")
+u = person("cancel@example.com")
 with ctx.as_user(u.id):
     j = jobs.create({"type": "url", "url": "https://www.youtube.com/watch?v=abcdefghijk", "name": "x"}, {}, enqueue=False)
     j["status"] = "running"

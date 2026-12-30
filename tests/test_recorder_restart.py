@@ -11,10 +11,11 @@ import json, os, subprocess, sys, tempfile, time
 APP = sys.argv[1:2] == ["app"]
 if not APP:
     os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-restart-")
-os.environ.update(DATABASE_URL="", PEAKCUT_RECORDER="1", PEAKCUT_VERIFY_EMAIL="0",
+os.environ.update(DATABASE_URL="", PEAKCUT_RECORDER="1",
                   PYTHONIOENCODING="utf-8")
 sys.path.insert(0, ".")
 from pathlib import Path   # noqa: E402
+from people import person
 from studio import capture, config   # noqa: E402
 
 STREAM = config.DATA_DIR / "stream.ts"
@@ -34,7 +35,7 @@ def app(phase: str):
     """One life of the app. Phase 1 starts the recording and waits to be killed; phase 2 picks it up."""
     import threading
     import numpy as np
-    from studio import alerts, auth, brain, creators, ctx, db, jobs, live, transcribe
+    from studio import alerts, brain, creators, ctx, db, jobs, live, transcribe
     db.init()
 
     def hear(audio, on_progress=None, lang=None):
@@ -72,7 +73,7 @@ def app(phase: str):
     out = {}
     try:
         if phase == "1":
-            u, _ = auth._create("live@example.com", "live", password_hash="x")
+            u = person("live@example.com")
             with ctx.as_user(u.id):
                 c = creators.create({"name": "Tester", "channel": URL})
                 job = live.start_session(c, URL)

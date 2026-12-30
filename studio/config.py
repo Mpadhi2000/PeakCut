@@ -181,16 +181,6 @@ HOST = env("PEAKCUT_HOST", "127.0.0.1")
 PORT = int(env("PEAKCUT_PORT") or "8765")
 PUBLIC_URL = (env("PEAKCUT_PUBLIC_URL") or f"http://127.0.0.1:{PORT}").rstrip("/")   # e.g. https://peakcut.com
 HTTPS = PUBLIC_URL.startswith("https://")
-SESSION_DAYS = int(env("PEAKCUT_SESSION_DAYS", "30"))
-# Accounts are off by default: PeakCut opens straight into the dashboard, with no sign-in, which is what you want
-# on your own computer. On a server that other people can reach, set PEAKCUT_ACCOUNTS=1: everyone then signs up
-# and signs in, and each person only sees their own videos.
-ACCOUNTS = env("PEAKCUT_ACCOUNTS", "0") == "1"
-# The links along the top of the dashboard: the project's code, and where to support it. Feedback goes to the
-# maker's Instagram. Set any to an empty value to hide it, or point them at your own pages in a fork.
-REPO_URL = env("PEAKCUT_REPO_URL", "https://github.com/haziqahmedqasmi/peakcut").strip()
-SUPPORT_URL = env("PEAKCUT_SUPPORT_URL", "https://haziqqasmi.com/membership").strip()
-FOLLOW_URL = env("PEAKCUT_FOLLOW_URL", "https://www.instagram.com/haziq.builds/").strip()
 
 # ---------------------------------------------------------------- limits (per user, and for the whole server)
 # Your own PeakCut has no limits unless you set them: 0 (the default) means "none" for every limit below. The
@@ -218,7 +208,7 @@ MAX_VIDEO_HOURS = _limit("PEAKCUT_MAX_VIDEO_HOURS")              # longest video
 MAX_LIVE_HOURS = _limit("PEAKCUT_MAX_LIVE_HOURS")                # a recording stops by itself after this long
 MAX_USER_GB = _limit("PEAKCUT_MAX_USER_GB")                      # disk space one account may fill
 MAX_CREATORS = int(_limit("PEAKCUT_MAX_CREATORS"))               # creators one account may add
-# 1 on a server with the recorder service (docker-compose.yml): live recordings run there and survive app updates
+# 1 when the recorder runs as its own program (python -m studio.recorder): live recordings run there and survive app updates
 RECORDER = env("PEAKCUT_RECORDER", "0") == "1"
 # Whole videos and stream recordings are kept after their clips are made (as before). On a server short of disk,
 # PEAKCUT_KEEP_SOURCE=0 deletes each whole video once its clips are made: only the clips stay (each with a few
@@ -253,23 +243,7 @@ def ai_ready() -> bool:
     return ai.ready()
 
 
-# ---------------------------------------------------------------- account emails (see mailer.py)
-SMTP_HOST = env("PEAKCUT_SMTP_HOST", "")
-SMTP_PORT = int(env("PEAKCUT_SMTP_PORT", "587"))
-SMTP_USER = env("PEAKCUT_SMTP_USER", "")
-MAIL_FROM = env("PEAKCUT_MAIL_FROM", "")
-CONTACT_EMAIL = env("PEAKCUT_CONTACT_EMAIL", "")
-LEGAL_NAME = env("PEAKCUT_LEGAL_NAME", "")            # the business that runs PeakCut, for the legal pages
-LEGAL_COUNTRY = env("PEAKCUT_LEGAL_COUNTRY", "")      # whose law applies, for the terms
-# Set to 1 on a public site with email set up: password sign-ups must then confirm their address before clipping.
-VERIFY_EMAIL = env("PEAKCUT_VERIFY_EMAIL", "0") == "1"
-
-
-def smtp_password() -> str:
-    return _secret("PEAKCUT_SMTP_PASSWORD", "PEAKCUT_SMTP_PASSWORD_FILE", r"\S{4,}")
-
-
-# ---------------------------------------------------------------- Google (sign in with Google, and connecting YouTube)
+# ---------------------------------------------------------------- Google (connecting YouTube)
 def google_client() -> tuple:
     """(client id, client secret). Either GOOGLE_CLIENT_ID/SECRET, or GOOGLE_CLIENT_FILE = the JSON Google lets you download."""
     return _keep("google", _read_google_client)
@@ -295,15 +269,11 @@ LINKEDIN_VERSION = (env("PEAKCUT_LINKEDIN_VERSION") or "202611").strip()
 
 
 # ---------------------------------------------------------------- Zernio (optional: post through one API key)
-# Zernio (zernio.com), PeakCut's sponsor, posts to YouTube, Instagram, TikTok, X, LinkedIn and Threads with one key,
-# so nobody has to register their own developer apps. It is the recommended way to post, never a requirement:
-# connecting each network with your own developer apps stays available.
-# Each person pastes their own key in Settings, Connected apps. ZERNIO_API_KEY (or ZERNIO_API_KEY_FILE) is used
-# only when sign-in is off, by the one built-in owner: on a shared site it would let everyone post to your accounts.
+# Zernio (zernio.com) posts to YouTube, Instagram, TikTok, X, LinkedIn and Threads with one key, so you don't have
+# to register your own developer apps. Connecting each network with your own developer apps stays available.
+# Paste the key in Settings, Connected apps, or set ZERNIO_API_KEY (or ZERNIO_API_KEY_FILE).
 ZERNIO_ON = env("PEAKCUT_ZERNIO", "1") == "1"            # 0 hides the Zernio option completely
 ZERNIO_API = (env("ZERNIO_API_URL") or "https://api.zernio.com/v2").rstrip("/")
-# Where the Zernio links in the app go (the "Powered by Zernio" badge and the sign-up step): PeakCut's sponsor link.
-ZERNIO_LINK = (env("ZERNIO_LINK") or "https://zernio.link/haziq-qasmi").strip()
 
 
 def zernio_env_key() -> str:
@@ -322,12 +292,6 @@ OUT_W, OUT_H, OUT_FPS = 1080, 1920, 30
 CAM_X = int(env("PEAKCUT_CAM_X") or "0")
 CAM_Y = int(env("PEAKCUT_CAM_Y") or "500")
 
-
-# The release people are told about: the What's new pop-up (web/index.html WN_VER is the same string), the bell
-# notice every account gets once, and the "new version" note an open page shows when it is older than this.
-RELEASE = "2026-12-22"
-RELEASE_NOTICE = env("PEAKCUT_RELEASE_NOTICE", "1") == "1"
-NEWS_ALWAYS = env("PEAKCUT_NEWS_ALWAYS", "0") == "1"      # for working on the pop-up: show it on every page load
 
 # https served by PeakCut itself, without a web server in front: both files set, and the site answers on https.
 # Meta only sends people back to https addresses after they connect Instagram. Leave empty for plain http.

@@ -1,5 +1,5 @@
 """Speech models for other spoken languages (Arabic first): downloading one only when asked, removing it, choosing
-the language for a video or a creator, Arabic words, and the second machine never using the wrong language's model.
+the language for a video or a creator, Arabic words.
 Runs against the code directly, with its own empty data folder; nothing is downloaded."""
 import hashlib
 import io
@@ -15,7 +15,7 @@ from pathlib import Path
 
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-speech-")
 os.environ.pop("PEAKCUT_MODELS", None)          # models are made and removed: only ever inside this test's folder
-os.environ.update(DATABASE_URL="", PEAKCUT_ACCOUNTS="0", PEAKCUT_FETCH_MODEL="0", PEAKCUT_AI_KEY="", PEAKCUT_AI_KEY_FILE="",
+os.environ.update(DATABASE_URL="", PEAKCUT_FETCH_MODEL="0", PEAKCUT_AI_KEY="", PEAKCUT_AI_KEY_FILE="",
                   PEAKCUT_PUBLIC_URL="http://127.0.0.1:8765")
 sys.path.insert(0, ".")
 from fastapi.testclient import TestClient  # noqa: E402
@@ -172,42 +172,6 @@ check("Arabic without the AI is spelled in Roman letters the caption font can dr
 arabic = "[1] " + "مرحبا بكم في الحلقة الجديدة سبسكرايب " * 3
 check("an Arabic transcript gets the note", brain.ARABIC_NOTE in brain._rules(15, 60, arabic), True)
 check("an English one does not", brain.ARABIC_NOTE in brain._rules(15, 60, "[1] hello and welcome back " * 5), False)
-
-# ---- the second machine: never the wrong language's model
-class Reply:
-    def __init__(self, code, body):
-        self.status_code, self.body = code, body
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise RuntimeError(self.status_code)
-
-    def json(self):
-        return self.body
-
-
-import httpx  # noqa: E402
-real_post = httpx.post
-piece = [transcribe.np.zeros(16000, dtype="float32")]
-old = {"pieces": [{"tokens": ["▁hi"], "timestamps": [0.0]}]}
-httpx.post = lambda *a, **k: Reply(200, old)               # an older machine: answers in English, says no language
-try:
-    transcribe._decode_remote(piece, "ar")
-    got = "used"
-except transcribe.RemoteLacks:
-    got = "refused"
-check("an older machine's English answer is not used for Arabic", got, "refused")
-check("...but still used for English", transcribe._decode_remote(piece, "en"), [(["▁hi"], [0.0])])
-httpx.post = lambda *a, **k: Reply(409, {})
-try:
-    transcribe._decode_remote(piece, "ar")
-    got = "used"
-except transcribe.RemoteLacks:
-    got = "refused"
-check("a machine without the Arabic model says so", got, "refused")
-httpx.post = lambda *a, **k: Reply(200, dict(old, lang="ar"))
-check("a machine with the Arabic model is used", transcribe._decode_remote(piece, "ar"), [(["▁hi"], [0.0])])
-httpx.post = real_post
 
 print("ALL PASSED" if not fails else f"{len(fails)} failed")
 shutil.rmtree(os.environ["PEAKCUT_DATA"], ignore_errors=True)

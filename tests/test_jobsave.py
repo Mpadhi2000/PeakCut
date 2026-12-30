@@ -10,7 +10,8 @@ from unittest.mock import patch
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-jobsave-")
 os.environ["DATABASE_URL"] = ""
 sys.path.insert(0, ".")
-from studio import auth, ctx, db, jobs  # noqa: E402
+from people import person
+from studio import ctx, db, jobs  # noqa: E402
 
 db.init()
 fails = []
@@ -21,7 +22,7 @@ def check(name, ok, extra=""):
     ok or fails.append(name)
 
 
-u, _ = auth._create("js@example.com", "Js", password_hash="x")
+u = person("js@example.com")
 real_replace = Path.replace
 
 

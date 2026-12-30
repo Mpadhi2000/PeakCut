@@ -544,7 +544,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return head + "\n".join(ev) + "\n"
 
 
-def build_ass(words, start, end, hook, style_name, highlight, hook_y, cap_y, note="", info=None, show_hook=True, hook_look=None,
+def build_ass(words, start, end, hook, style_name, highlight, hook_y, cap_y, info=None, show_hook=True, hook_look=None,
               script="", places=None, hook_at=0.0) -> str:
     """style_name: a template's caption settings (dict), or one of the old style names. script: "ur" or "hi" when the
     captions are in Urdu or Hindi script. places: where the captions go over time, when the layout changes."""
@@ -573,7 +573,6 @@ ScaledBorderAndShadow: yes
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Cap,{st['font']},{st['size']},&H00{st['base']},&H00{st['base']},&H00000000,&H70000000,0,0,0,0,100,100,0,0,1,{st['outline']},{st['shadow']},5,0,0,0,{-1 if script == 'ur' else 1}
 Style: Hook,{HOOK['font']},{HOOK['size']},&H00{HOOK['ink']},&H00{HOOK['ink']},&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1
-Style: Note,{HOOK['font']},46,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,4,0,5,0,0,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -582,15 +581,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     ev = _hook_events(_clean(hook), dur - hook_at, hook_y, info, hook_look) if show_hook else []
     if hook_at > 0:
         ev = [_shift(e, hook_at) for e in ev]
-    note = _clean(note)[:60]
-    if note:                            # the campaign's fixed line (a tag, a link), small, just under the heading
-        nfont = cyrillic_font(HOOK["font"], note)
-        nf, ns = _Font.get(nfont), 46
-        if nf.width(note, ns) > 940:
-            ns = max(26, int(ns * 940 / nf.width(note, ns)))
-        ny = ((info or {}).get("bottom") or hook_y) + 50
-        fn = f"\\fn{nfont}" if nfont != HOOK["font"] else ""
-        ev.append(f"Dialogue: 4,{_ts(0)},{_ts(dur)},Note,,0,0,0,,{{\\an5\\pos({W // 2},{ny:.0f})\\fs{ns}{fn}}}{note}")
     f = _Font.get(st["font"])
     inside = [dict(w, w=_clean(w["w"])) for w in words if w["s"] >= start - 0.05 and w["s"] < end]
     inside = sorted((w for w in inside if w["w"]), key=lambda w: w["s"])
@@ -887,32 +877,13 @@ def cam_filter(cam, layout, fg_h, crop="", frame=None):
                if "border" in frame else f"[vg][cm]overlay={cam['bx']}:{cam['by']}:shortest=1[v0];"))
 
 
-LOGO_BOX = {"s": (220, 70), "m": (320, 100), "l": (420, 130)}          # the most room a logo gets, by size
-LOGO_AT = {"tl": "44:56", "tc": "(W-w)/2:56", "tr": "W-w-44:56", "bl": "44:H-h-300", "bc": "(W-w)/2:H-h-300", "br": "W-w-44:H-h-300"}
-LOGO_STILL, LOGO_MOVING = (".png", ".jpg", ".jpeg", ".webp"), (".gif", ".mp4", ".mov", ".webm")
-
-
-def _logo(logo, n):
-    """ffmpeg inputs and the filter that scales this logo for input n. A full-frame one (a 1080x1920 template with the
-    logo already in place) covers the whole clip; any other sits in a corner, clear of the heading and the captions."""
-    path = Path(logo["path"])
-    ext = path.suffix.lower()
-    args = ["-ignore_loop", "0"] if ext == ".gif" else ["-stream_loop", "-1"] if ext in LOGO_MOVING else ["-loop", "1"]
-    if logo.get("pos") == "full":
-        return args + ["-i", str(path)], f"[{n}:v]scale={W}:{H},format=rgba[lg]", "0:0"
-    bw, bh = LOGO_BOX.get(logo.get("size"), LOGO_BOX["m"])
-    return (args + ["-i", str(path)], f"[{n}:v]scale=w={bw}:h={bh}:force_original_aspect_ratio=decrease,format=rgba[lg]",
-            LOGO_AT.get(logo.get("pos"), LOGO_AT["tl"]))
-
-
 _qsv_ok = None
 RENDER_SECONDS = 600      # one clip's video encode; far beyond normal, so a frozen encoder is stopped, not waited on
 
 
 def render_clip(src: Path, out_dir: Path, name: str, clip: dict, words: list, src_w: int, src_h: int, extras: dict = None) -> dict:
     """Writes <name>.mp4, <name>.jpg and <name>.ass into out_dir. Returns file names.
-    extras: what the creator's campaign puts on every clip: {"logo": {"path", "pos", "size"}, "note": "a fixed line",
-    "cam": where the streamer's cam was found in the source (shares of its frame)}."""
+    extras: {"cam": where the streamer's cam was found in the source (shares of its frame)}."""
     extras = extras or {}
     start, end = float(clip["start"]), float(clip["end"])
     if start < 0:
@@ -966,7 +937,7 @@ def render_clip(src: Path, out_dir: Path, name: str, clip: dict, words: list, sr
     info = {"emoji": []}
     show_caps = look["cap"]["show"] and clip.get("captions", True) is not False     # the style, and the captions switch
     ass = build_ass(words if show_caps else [], start, end, clip.get("hook", ""), look["cap"], clip.get("highlight_words", []),
-                    hook_y, cap_y, note=extras.get("note", ""), info=info, show_hook=look["hook"]["show"],
+                    hook_y, cap_y, info=info, show_hook=look["hook"]["show"],
                     hook_look=look["hook"], script=clip.get("script") or "", places=places)
     # The clip is made in a short work folder and moved into place afterwards. The caption step of ffmpeg cannot
     # open files whose full path is longer than 260 characters on Windows, which a data folder deep inside other
@@ -1109,12 +1080,6 @@ def _render_in(work: Path, src: Path, out_dir: Path, name: str, start, end, layo
     caps = f"[v0]ass=filename={name}.ass:fontsdir=f[v1]"
     fc += caps
     emoji_at = []                                         # each emoji's fade, to put on a piece's own clock
-    logo = extras.get("logo")
-    if logo and Path(logo.get("path", "")).is_file():
-        args, scale, at = _logo(logo, n)
-        more += args
-        fc += f";{scale};[{last}][lg]overlay={at}:shortest=1[vl]"
-        last, n = "vl", n + 1
     for i, e in enumerate(info["emoji"]):
         png = work / f"{name}.e{i}.png"
         if emoji_png(e["ch"], png, e["size"]):
@@ -1139,9 +1104,8 @@ def _render_in(work: Path, src: Path, out_dir: Path, name: str, start, end, layo
     err, ok = None, False
     head = f"fps={config.OUT_FPS},"
     # In pieces only with the encoder every piece can share (the hardware one is tried once first), a graph of the
-    # usual shape, no moving picture, and a clip long enough to be worth it.
-    moving = bool(logo) and Path(str(logo.get("path", ""))).suffix.lower() in (".gif", ".webm", ".mov")
-    k = 1 if (picture or moving or _qsv_ok is not False or end - start < 8 or fc.count(head) != 1 or fc.count(caps) != 1) \
+    # usual shape, and a clip long enough to be worth it.
+    k = 1 if (picture or _qsv_ok is not False or end - start < 8 or fc.count(head) != 1 or fc.count(caps) != 1) \
         else spare_pieces()
     if k > 1:
         def fc_of(off, n0, n1):      # this piece's graph: the clip's frames n0..n1 only, the captions and emoji on the clip's clock

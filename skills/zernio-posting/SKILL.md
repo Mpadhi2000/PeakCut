@@ -5,7 +5,7 @@ description: Post PeakCut clips to YouTube, Instagram, TikTok, X, LinkedIn and T
 
 # Posting PeakCut clips through Zernio
 
-[Zernio](https://zernio.link/haziq-qasmi), PeakCut's sponsor, posts to YouTube, Instagram, TikTok, X, LinkedIn and Threads with one API
+[Zernio](https://zernio.com) posts to YouTube, Instagram, TikTok, X, LinkedIn and Threads with one API
 key. PeakCut uses it as its recommended way to post clips; registering your own developer apps stays available as
 the alternative.
 
@@ -22,14 +22,13 @@ retries and the post status for you.
 
 ## 1. Through a running PeakCut (recommended)
 
-PeakCut runs at `http://127.0.0.1:8765` by default (`PEAKCUT_PORT`). With sign-in on (`PEAKCUT_ACCOUNTS=1`) these
-calls need the person's signed-in session, so ask them to do the key step in the browser instead.
+PeakCut runs at `http://127.0.0.1:8765` by default (`PEAKCUT_PORT`).
 
 1. **Is Zernio set up?** `GET /api/zernio` answers `{"ready": true|false, "accounts": N, ...}`. It never returns
    the key.
 2. **Add the key** (only if not ready): `PUT /api/zernio` with `{"key": "<the key>"}`. PeakCut checks it with
    Zernio first; a wrong key comes back as 400 with a plain message, and nothing is saved.
-   On a computer without sign-in, `ZERNIO_API_KEY` in PeakCut's `.env` works too.
+   `ZERNIO_API_KEY` in PeakCut's `.env` works too.
 3. **Accounts:** `GET /api/accounts`. Zernio accounts have `"via": "zernio"` and a `platform` of `youtube`,
    `instagram`, `tiktok`, `twitter` (X), `linkedin` or `threads`. PeakCut checks Zernio for added or
    removed accounts by itself (at most every 30 seconds); `POST /api/zernio/sync` checks right now.

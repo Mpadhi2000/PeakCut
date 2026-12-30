@@ -3,7 +3,7 @@ stand-ins answering the way their documentation says, so nothing leaves this mac
 import json, os, sys, tempfile, time
 from urllib.parse import parse_qs, urlparse
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-connect-")
-os.environ.update(DATABASE_URL="", PEAKCUT_ACCOUNTS="1", PEAKCUT_PUBLIC_URL="https://clips.example.com", PEAKCUT_VERIFY_EMAIL="0",
+os.environ.update(DATABASE_URL="", PEAKCUT_PUBLIC_URL="https://clips.example.com",
                   GOOGLE_CLIENT_ID="", GOOGLE_CLIENT_SECRET="", GOOGLE_CLIENT_FILE="", PEAKCUT_IG_APP_ID="", PEAKCUT_IG_APP_SECRET="",
                   PEAKCUT_TIKTOK_CLIENT_KEY="", PEAKCUT_TIKTOK_CLIENT_SECRET="")
 sys.path.insert(0, ".")
@@ -19,48 +19,28 @@ def check(n, got, want=True):
 
 BASE = "https://clips.example.com"
 ORIGIN = {"Origin": BASE}
-def person(email, admin=False):
-    u, _ = auth._create(email, email.split("@")[0], password_hash="x")
-    if admin:
-        with db.engine.begin() as c:
-            c.execute(db.users.update().where(db.users.c.id == u.id).values(is_admin=True))
-    cl = TestClient(server.app, base_url=BASE, follow_redirects=False)
-    cl.cookies.set(auth.COOKIE, auth.start_session(u.id))
-    return u, cl
-boss, a = person("boss@example.com", admin=True)
-user, b = person("user@example.com")
+cl = TestClient(server.app, base_url=BASE, follow_redirects=False)
+user = auth.local_user()
 
-# ---- nothing is set up: the buttons say so, and only an admin may set it up
-st = b.get("/api/status").json()
+# ---- nothing is set up: the buttons say so
+st = cl.get("/api/status").json()
 check("nothing can be connected before setup", st["connect"], {"youtube": False, "instagram": False, "tiktok": False,
                                                              "twitter": False, "linkedin": False, "threads": False})
-check("a normal user cannot see the setup", b.get("/api/apps").status_code, 404)
-check("...or change it", b.put("/api/apps", json={"platform": "tiktok", "client_id": "abcd", "client_secret": "x"}, headers=ORIGIN).status_code, 404)
-r = b.get("/oauth/instagram/start")
+r = cl.get("/oauth/instagram/start")
 check("Connect before setup comes back with a reason", (r.status_code, "connect_error" in r.headers.get("location", "")), (303, True))
-check("setup from another website is refused", a.put("/api/apps", json={"platform": "tiktok", "client_id": "abcd1234", "client_secret": "s"},
+check("setup from another website is refused", cl.put("/api/apps", json={"platform": "tiktok", "client_id": "abcd1234", "client_secret": "s"},
                                                     headers={"Origin": "https://evil.example"}).status_code, 403)
-check("a bad id is refused", a.put("/api/apps", json={"platform": "tiktok", "client_id": "a b<", "client_secret": "s"}, headers=ORIGIN).status_code, 400)
+check("a bad id is refused", cl.put("/api/apps", json={"platform": "tiktok", "client_id": "a b<", "client_secret": "s"}, headers=ORIGIN).status_code, 400)
 for pf, cid in (("youtube", "g-client-123.apps"), ("instagram", "1234567890"), ("tiktok", "awtiktokkey123")):
-    r = a.put("/api/apps", json={"platform": pf, "client_id": cid, "client_secret": f"{pf}-secret-value"}, headers=ORIGIN)
+    r = cl.put("/api/apps", json={"platform": pf, "client_id": cid, "client_secret": f"{pf}-secret-value"}, headers=ORIGIN)
     check(f"{pf} app saved", (r.status_code, r.json()[pf]["ready"]), (200, True))
-apps = a.get("/api/apps").json()
+apps = cl.get("/api/apps").json()
 check("secrets are never sent back", any("secret-value" in json.dumps(v) for v in apps.values()), False)
 check("each platform shows the address to register", apps["tiktok"]["redirect"], BASE + "/oauth/tiktok/callback")
-r = a.put("/api/apps", json={"platform": "tiktok", "client_id": "", "client_secret": "tiktok-secret-value2"}, headers=ORIGIN)
+r = cl.put("/api/apps", json={"platform": "tiktok", "client_id": "", "client_secret": "tiktok-secret-value2"}, headers=ORIGIN)
 check("a new secret alone keeps the saved id", accounts.app_keys("tiktok"), ("awtiktokkey123", "tiktok-secret-value2"))
-check("everyone can connect now (only the three apps set up here)", b.get("/api/status").json()["connect"],
+check("they can be connected now (only the three apps set up here)", cl.get("/api/status").json()["connect"],
       {"youtube": True, "instagram": True, "tiktok": True, "twitter": False, "linkedin": False, "threads": False})
-r = a.put("/api/apps", json={"platform": "tiktok", "client_id": "awtiktokkey123", "client_secret": "", "open": False}, headers=ORIGIN)
-check("an admin can keep a platform to testers only", (r.status_code, r.json()["tiktok"]["open"]), (200, False))
-check("...then ordinary users are not offered it", b.get("/api/status").json()["connect"]["tiktok"], False)
-check("...but the admin still is, to test", a.get("/api/status").json()["connect"]["tiktok"], True)
-check("...and Home's Connect pill follows what is open to everyone", a.get("/api/status").json()["open"]["tiktok"], False)
-r = b.get("/oauth/tiktok/start")
-check("...a user pressing Connect anyway is told why", (r.status_code, "connect_error" in r.headers["location"]), (303, True))
-a.put("/api/apps", json={"platform": "tiktok", "client_id": "awtiktokkey123", "client_secret": "", "open": True}, headers=ORIGIN)
-check("opened again: everyone can connect", b.get("/api/status").json()["connect"]["tiktok"], True)
-
 
 # ---- the platforms, as stand-ins
 class R:
@@ -138,31 +118,27 @@ def connect(cl, pf, code="code1"):
     state = parse_qs(loc.query)["state"][0]
     back = cl.get(f"/oauth/{pf}/callback", params={"code": code, "state": state})
     return loc, back
-loc, back = connect(b, "youtube")
+loc, back = connect(cl, "youtube")
 check("YouTube: Google's page, asking to upload", (loc.netloc, "youtube.upload" in parse_qs(loc.query)["scope"][0]), ("accounts.google.com", True))
 check("YouTube: back on Connected apps, connected", (back.status_code, back.headers["location"].startswith("/app/settings/apps?connected=youtube")), (303, True))
-loc, back = connect(b, "instagram", "igcode#_")
+loc, back = connect(cl, "instagram", "igcode#_")
 q = parse_qs(loc.query)
 check("Instagram: Instagram's own page, with publishing permission", (loc.netloc, q["client_id"][0], "instagram_business_content_publish" in q["scope"][0]),
       ("www.instagram.com", "1234567890", True))
 check("Instagram: connected, with the #_ Instagram adds to the code removed", "connected=instagram" in back.headers["location"])
-loc, back = connect(b, "tiktok")
+loc, back = connect(cl, "tiktok")
 q = parse_qs(loc.query)
 check("TikTok: TikTok's own page, asking to post", (loc.netloc, q["client_key"][0], q["scope"][0]), ("www.tiktok.com", "awtiktokkey123", "user.info.basic,video.publish,video.upload"))
 check("TikTok: connected", "connected=tiktok" in back.headers["location"])
-accs = {x["platform"]: x for x in b.get("/api/accounts").json()}
+accs = {x["platform"]: x for x in cl.get("/api/accounts").json()}
 check("all three accounts are listed with their names", (accs["youtube"]["name"], accs["instagram"]["name"], accs["tiktok"]["name"]),
       ("My Channel", "@clipper", "@streamerclips"))
-check("tokens never reach the page", any(t in b.get("/api/accounts").text for t in ("ig-long", "tt-access", "yt-refresh")), False)
-check("someone else's accounts are not mine", a.get("/api/accounts").json(), [])
-r = b.get("/oauth/tiktok/callback", params={"code": "x", "state": "made-up"})
+check("tokens never reach the page", any(t in cl.get("/api/accounts").text for t in ("ig-long", "tt-access", "yt-refresh")), False)
+r = cl.get("/oauth/tiktok/callback", params={"code": "x", "state": "made-up"})
 check("a made-up return is refused", "connect_error" in r.headers["location"])
-r = b.get("/oauth/tiktok/callback", params={"error": "access_denied"})
+r = cl.get("/oauth/tiktok/callback", params={"error": "access_denied"})
 check("cancelling on the platform says so", "cancelled" in r.headers["location"])
-loc = urlparse(a.get("/oauth/tiktok/start").headers["location"])
-r = b.get("/oauth/tiktok/callback", params={"code": "c", "state": parse_qs(loc.query)["state"][0]})
-check("one person's sign-in cannot be finished by another", "connect_error" in r.headers["location"])
-check("an unknown platform does not exist", b.get("/oauth/myspace/start").status_code, 404)
+check("an unknown platform does not exist", cl.get("/oauth/myspace/start").status_code, 404)
 
 # ---- the one-hour links Instagram fetches clips from
 with ctx.as_user(user.id):
@@ -209,20 +185,20 @@ with ctx.as_user(user.id):
     check("TikTok: an old sign-in is renewed, and the new refresh token kept", accounts.get(ttacc["id"])["refresh_token"], "tt-refresh-2")
 
 # ---- Instagram through Facebook login (newer Meta apps): a login configuration id switches it on
-r = a.put("/api/apps", json={"platform": "instagram", "client_id": "", "client_secret": "", "config_id": "12ab"}, headers=ORIGIN)
+r = cl.put("/api/apps", json={"platform": "instagram", "client_id": "", "client_secret": "", "config_id": "12ab"}, headers=ORIGIN)
 check("a configuration id that is not digits is refused", r.status_code, 400)
-r = a.put("/api/apps", json={"platform": "instagram", "client_id": "", "client_secret": "newer-app-secret", "config_id": "1122334455667788"}, headers=ORIGIN)
+r = cl.put("/api/apps", json={"platform": "instagram", "client_id": "", "client_secret": "newer-app-secret", "config_id": "1122334455667788"}, headers=ORIGIN)
 check("the configuration id is saved with the app", (r.status_code, r.json()["instagram"]["facebook"]), (200, True))
 check("...and never sent back whole", "1122334455667788" in json.dumps(r.json()), False)
-loc, back = connect(b, "instagram", "fbcode")
+loc, back = connect(cl, "instagram", "fbcode")
 q = parse_qs(loc.query)
 check("Instagram (Facebook login): Facebook's page, asking by configuration, as a code",
       (loc.netloc, q["config_id"][0], q["override_default_response_type"][0], q["response_type"][0]), ("www.facebook.com", "1122334455667788", "true", "code"))
 check("Instagram (Facebook login): connected", "connected=instagram" in back.headers["location"])
 check("...and the person is asked to sign in, so they can choose Instagram", q.get("prompt"), ["login"])
-fbacc = next(x for x in b.get("/api/accounts").json() if x["name"] == "@fbclipper")
+fbacc = next(x for x in cl.get("/api/accounts").json() if x["name"] == "@fbclipper")
 check("the shared Instagram account is listed with its type", fbacc["detail"], "Business account")
-check("its token never reaches the page", any(t in b.get("/api/accounts").text for t in ("fb-short-token", "fb-long-token")), False)
+check("its token never reaches the page", any(t in cl.get("/api/accounts").text for t in ("fb-short-token", "fb-long-token")), False)
 with ctx.as_user(user.id):
     ig2 = accounts.get(fbacc["id"])
     check("the short-lived token is swapped for a long-lived one", ig2["token"], "fb-long-token")
@@ -235,7 +211,7 @@ with ctx.as_user(user.id):
     ig2["token_time"] = 0; accounts._put(ig2)
     check("an old token is renewed (the swap again) and the time reset", (accounts._ig_token(accounts.get(fbacc["id"])), time.time() - accounts.get(fbacc["id"])["token_time"] < 5),
           ("fb-long-token", True))
-r = b.get("/oauth/instagram/callback", params={"code": "wrong", "state": parse_qs(urlparse(b.get("/oauth/instagram/start").headers["location"]).query)["state"][0]})
+r = cl.get("/oauth/instagram/callback", params={"code": "wrong", "state": parse_qs(urlparse(cl.get("/oauth/instagram/start").headers["location"]).query)["state"][0]})
 check("a wrong code says it was not connected", "connect_error" in r.headers["location"])
 
 # ---- finding the Instagram account after Facebook login: through a Page shared by a business, and clear reasons when none
@@ -256,43 +232,23 @@ def fb_variant(debug, pages, page_lookup):
 both = ["instagram_basic", "instagram_content_publish", "pages_show_list", "pages_read_engagement"]
 accounts.httpx.get = fb_variant({"user_id": "fbp", "scopes": both, "granular_scopes": [{"scope": "pages_show_list", "target_ids": ["page77"]}]},
                                 [], {"id": "page77", "connected_instagram_account": {"id": "9002"}})
-loc, back = connect(b, "instagram", "fbcode")
+loc, back = connect(cl, "instagram", "fbcode")
 check("an Instagram account linked to a Page shared through a business is found", "connected=instagram" in back.headers["location"])
 accounts.httpx.get = fb_variant({"user_id": "fbp", "scopes": both, "granular_scopes": []}, [], {})
-loc, back = connect(b, "instagram", "fbcode")
+loc, back = connect(cl, "instagram", "fbcode")
 check("no Page shared: says to tick the Page", "Page" in back.headers["location"] and "connect_error" in back.headers["location"])
 _g = fb_variant({"user_id": "fbp", "scopes": ["instagram_basic", "instagram_content_publish"], "granular_scopes": []}, [], {})
 accounts.httpx.get = lambda url, params=None, headers=None, timeout=None: (
     R(200, {"data": [{"id": "9002"}]}) if url.endswith("/me/instagram_accounts") else _g(url, params, headers, timeout))
-loc, back = connect(b, "instagram", "fbcode")
+loc, back = connect(cl, "instagram", "fbcode")
 check("a business sign-in with no Page: its Instagram account is still found", "connected=instagram" in back.headers["location"])
 accounts.httpx.get = fb_variant({"user_id": "fbp", "scopes": both, "granular_scopes": []}, [{"id": "page1"}], {})
-loc, back = connect(b, "instagram", "fbcode")
+loc, back = connect(cl, "instagram", "fbcode")
 check("a Page without Instagram: says to link Instagram to it", "linked" in back.headers["location"])
 accounts.httpx.get = fb_variant({"user_id": "fbp", "scopes": ["pages_show_list"], "granular_scopes": []}, [], {})
-loc, back = connect(b, "instagram", "fbcode")
+loc, back = connect(cl, "instagram", "fbcode")
 check("Instagram permission left unticked: says to leave every permission ticked", "ticked" in back.headers["location"])
 accounts.httpx.get = get
-
-# ---- what Meta requires of a live app: the deletion page, and the callbacks that remove a person's account
-import base64, hashlib, hmac as _hmac
-def signed(uid, secret):
-    payload = base64.urlsafe_b64encode(json.dumps({"user_id": uid, "algorithm": "HMAC-SHA256"}).encode()).rstrip(b"=").decode()
-    sig = base64.urlsafe_b64encode(_hmac.new(secret.encode(), payload.encode(), hashlib.sha256).digest()).rstrip(b"=").decode()
-    return f"{sig}.{payload}"
-pg = anon.get("/data-deletion")
-check("a data-deletion page, public, says how to remove data", (pg.status_code, "Disconnect" in pg.text), (200, True))
-secret_now = accounts.app_keys("instagram")[1]
-with ctx.as_user(user.id):
-    acc_fb = accounts.get(fbacc["id"])
-    check("the Instagram account remembers which Facebook person shared it", acc_fb.get("fb_user"), "")   # the stand-in debug_token names no user
-    acc_fb["fb_user"] = "fbperson42"; accounts._put(acc_fb)
-r = anon.post("/webhooks/meta/data-deletion", data={"signed_request": signed("fbperson42", "wrong-secret")})
-check("a request not signed by Meta is refused", r.status_code, 400)
-r = anon.post("/webhooks/meta/data-deletion", data={"signed_request": signed("fbperson42", secret_now)})
-check("Meta's deletion request: answered with a page and a confirmation code", (r.status_code, r.json()["url"].startswith(BASE + "/data-deletion?code="), len(r.json()["confirmation_code"])), (200, True, 16))
-check("...and that person's Instagram account is gone", any(x["id"] == fbacc["id"] for x in b.get("/api/accounts").json()), False)
-check("...while other accounts stay", any(x["platform"] == "tiktok" for x in b.get("/api/accounts").json()), True)
 
 print("ALL PASSED" if not fails else f"{len(fails)} failed")
 import shutil; db.engine.dispose(); shutil.rmtree(os.environ["PEAKCUT_DATA"], ignore_errors=True)

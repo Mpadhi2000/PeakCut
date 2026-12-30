@@ -114,7 +114,8 @@ os.environ.update(PEAKCUT_DATA=tempfile.mkdtemp(prefix="pc-networks-"), DATABASE
                   PEAKCUT_LINKEDIN_CLIENT_ID="li-client", PEAKCUT_LINKEDIN_CLIENT_SECRET="li-secret",
                   PEAKCUT_THREADS_APP_ID="1234567", PEAKCUT_THREADS_APP_SECRET="th-secret")
 sys.path.insert(0, ".")
-from studio import accounts, auth, config, ctx, db, posting   # noqa: E402
+from people import person
+from studio import accounts, config, ctx, db, posting   # noqa: E402
 db.init()
 accounts.XAPI, accounts.LI_AUTH, accounts.LI_API, accounts.TH = BASE + "/x/2", BASE + "/li-auth", BASE + "/li", BASE + "/th"
 accounts.X_CHUNK = 1000                     # a small chunk, so the 2,500-byte test clip goes up in three pieces
@@ -132,7 +133,7 @@ def last(path):
 
 clip = Path(os.environ["PEAKCUT_DATA"]) / "clip.mp4"
 clip.write_bytes(os.urandom(2500))
-u, _ = auth._create("networks@example.com", "N", password_hash="x")
+u = person("networks@example.com")
 with ctx.as_user(u.id):
     for pf in ("twitter", "linkedin", "threads"):
         check(f"{accounts.PLATFORM_NAMES[pf]} can be connected once its app is set", accounts.can_connect(pf))

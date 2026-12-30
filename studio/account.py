@@ -1,4 +1,4 @@
-"""Deleting things for good: one clip, a creator with everything under it, or a whole account.
+"""Deleting things for good: one clip, or a creator with everything under it.
 
 Nothing here can be undone, so every caller asks the person first. Work in progress is never pulled out from under
 itself: a video still being made, or a stream still being recorded, has to finish or be stopped first."""
@@ -7,7 +7,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from . import auth, config, creators, ctx, db, jobs, live, usage
+from . import config, creators, ctx, jobs, live
 
 
 class Busy(Exception):
@@ -188,40 +188,3 @@ def delete_creator(cid: str, keep_videos: bool = False) -> dict:
     shutil.rmtree(creators.root(cid), ignore_errors=True)
     ctx.bump()
     return {"ok": True, "videos": len(mine), "kept": keep_videos}
-
-
-# ---------------------------------------------------------------- the whole account
-def delete_account(uid: str) -> dict:
-    """Remove an account and everything it owns: recordings, videos, clips, creators, connected accounts and
-    history. Sign-in is removed too."""
-    u = auth.get_user(uid)
-    if not u:
-        return {"ok": False}
-    if u.is_admin:
-        raise Busy("Admin accounts can't be deleted. Make it a normal account first.")
-    with ctx.as_user(uid):
-        for s in list(live.SESSIONS.values()):
-            if s.job.get("user") == uid and not s.finished:
-                raise Busy("A stream is still being recorded. Stop the recording first.")
-        mine = jobs.list_jobs()
-        if any(_busy(j) for j in mine):
-            raise Busy("A video is still being made. Wait for it to finish, then delete the account.")
-        for j in mine:
-            jobs.delete(j["id"])
-    with db.engine.begin() as c:
-        for t in reversed(db.meta.sorted_tables):
-            if t.name != "users" and "user_id" in t.c:
-                c.execute(t.delete().where(t.c.user_id == uid))
-        c.execute(db.users.delete().where(db.users.c.id == uid))
-    auth.forget(uid)
-    creators._mem.pop(uid, None)
-    try:
-        from . import accounts
-        accounts._settings_mem.pop(uid, None)
-    except Exception:  # noqa: BLE001
-        pass
-    from . import posting
-    posting.forget(uid)                            # scheduled posts must not outlive the account that owns them
-    usage.forget(uid)
-    shutil.rmtree(config.user_dir(uid), ignore_errors=True)
-    return {"ok": True}

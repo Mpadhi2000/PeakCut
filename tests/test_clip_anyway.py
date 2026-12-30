@@ -4,13 +4,14 @@ picked from the sound. With PEAKCUT_TIDY=1 a video with no clips keeps
 its source a few days so this works. The slow parts (video, audio, the AI) are replaced by stand-ins."""
 import json, os, sys, tempfile, time
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-anyway-")
-os.environ.update(DATABASE_URL="", PEAKCUT_VERIFY_EMAIL="0", PEAKCUT_KEEP_SOURCE="0", PEAKCUT_TIDY="1",
+os.environ.update(DATABASE_URL="", PEAKCUT_PUBLIC_URL="https://clips.example.com", PEAKCUT_KEEP_SOURCE="0", PEAKCUT_TIDY="1",
                   PEAKCUT_AI_PROVIDER="ollama", PEAKCUT_AI_MODELS="test-model", PEAKCUT_AI_BASE_URL="http://127.0.0.1:9/v1")
 sys.path.insert(0, ".")
 from pathlib import Path   # noqa: E402
 import numpy as np   # noqa: E402
 from fastapi.testclient import TestClient   # noqa: E402
-from studio import auth, brain, ctx, db, jobs, media, server, transcribe   # noqa: E402
+from people import person
+from studio import brain, ctx, db, jobs, media, server, transcribe   # noqa: E402
 db.init()
 fails = []
 
@@ -34,10 +35,9 @@ check("Clip anyway tells the AI it must return moments", "Do NOT return []" in p
 check("if the AI still returns none, nothing is picked from the sound", forced, [])
 
 # ---- a person and a finished video with nothing clipped
-u, _ = auth._create("a@example.com", "a", password_hash="x")
+u = person("a@example.com")
 BASE = "https://clips.example.com"
 cl = TestClient(server.app, base_url=BASE, follow_redirects=False)
-cl.cookies.set(auth.COOKIE, auth.start_session(u.id))
 H = {"Origin": BASE}
 with ctx.as_user(u.id):
     job = jobs.create({"type": "file", "path": "", "name": "talk.mp4"}, {}, enqueue=False)
@@ -97,9 +97,5 @@ check("live recordings are refused (they have Clip now)", cl.post(f"/api/jobs/{j
 job["kind"] = "video"; src.unlink(missing_ok=True)
 r = cl.post(f"/api/jobs/{job['id']}/clip-anyway", headers=H)
 check("an upload that is gone from the server asks to be uploaded again", (r.status_code, "Upload the video again" in r.text), (400, True))
-v, _ = auth._create("b@example.com", "b", password_hash="x")
-other = TestClient(server.app, base_url=BASE, follow_redirects=False)
-other.cookies.set(auth.COOKIE, auth.start_session(v.id))
-check("someone else's video can't be touched", other.post(f"/api/jobs/{job['id']}/clip-anyway", headers=H).status_code, 404)
 print("ALL PASSED" if not fails else f"{len(fails)} FAILED")
 sys.exit(1 if fails else 0)

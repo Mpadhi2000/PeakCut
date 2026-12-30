@@ -4,7 +4,8 @@ restart in between doesn't mark it failed. Nothing is uploaded (YouTube is stood
 import os, sys, tempfile, time
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-ytp-"); os.environ["DATABASE_URL"] = ""
 sys.path.insert(0, ".")
-from studio import accounts, auth, ctx, db, posting   # noqa: E402
+from people import person
+from studio import accounts, ctx, db, posting   # noqa: E402
 db.init()
 fails = []
 
@@ -13,7 +14,7 @@ def check(n, ok, x=""):
     print(("PASS " if ok else "FAIL ") + n + (f"  {x}" if x and not ok else "")); ok or fails.append(n)
 
 
-u, _ = auth._create("ytp@example.com", "Y", password_hash="x")
+u = person("ytp@example.com")
 state = {"v1": ("uploaded", ""), "v2": ("rejected", "duplicate")}
 accounts.youtube_states = lambda acc, ids: {i: state[i] for i in ids}
 accounts.get = lambda aid: {"id": aid, "platform": "youtube", "name": "My channel"}

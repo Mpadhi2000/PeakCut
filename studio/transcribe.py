@@ -2,9 +2,7 @@
 spoken language (see MODELS in fetch_model.py). Each language has its own copies of its model; one that has not
 been used for a while is put away to free the memory (English stays).
 
-It runs in one of two places. On this machine's processors (the default), or, when PEAKCUT_ASR_URL is set, on a
-separate machine with a graphics card (studio/asr_worker.py), which does the same work many times faster. If that
-machine cannot be reached, the pieces are done here instead, so transcription never stops because of it."""
+It runs on this machine's processors."""
 import os
 import queue
 import re
@@ -23,10 +21,7 @@ _lock = threading.Lock()
 _CPUS = os.cpu_count() or 4
 PROVIDER = os.environ.get("PEAKCUT_ASR_PROVIDER", "cpu").strip().lower() or "cpu"      # "cuda" on a graphics card
 THREADS = int(os.environ.get("PEAKCUT_ASR_THREADS") or (4 if _CPUS >= 8 else max(2, _CPUS - 2)))
-# With a graphics-card machine (PEAKCUT_ASR_URL), this machine's processors only stand in while it is away: one
-# copy, so captions here never take more than a few cores from recordings and the website. Without one, every core
-# this machine can spare.
-COPIES = int(os.environ.get("PEAKCUT_ASR_COPIES") or (1 if PROVIDER != "cpu" or os.environ.get("PEAKCUT_ASR_URL", "").strip()
+COPIES = int(os.environ.get("PEAKCUT_ASR_COPIES") or (1 if PROVIDER != "cpu"
                                                       else max(1, _CPUS // THREADS) if _CPUS >= 8 else 1))
 IDLE = int(os.environ.get("PEAKCUT_ASR_IDLE_MINUTES", "15")) * 60      # a language unused this long is put away
 
@@ -65,17 +60,6 @@ def unload(lang: str) -> bool:
                 return False
             del _pools[lang]
     return True
-
-# The machine with the graphics card, if there is one.
-REMOTE = os.environ.get("PEAKCUT_ASR_URL", "").strip().rstrip("/")
-REMOTE_TOKEN = os.environ.get("PEAKCUT_ASR_TOKEN", "").strip()
-REMOTE_BATCH = int(os.environ.get("PEAKCUT_ASR_REMOTE_BATCH", "8"))         # pieces sent together: the card does them at once
-REMOTE_PARALLEL = int(os.environ.get("PEAKCUT_ASR_REMOTE_PARALLEL", "4"))   # pieces of one video worked on at once
-# The card has a ceiling: beyond a few requests at once it gets no faster. So only this many are sent to it at a
-# time (all videos together), and the rest is done on this machine's own processors at the same moment: both are used.
-REMOTE_SLOTS = threading.BoundedSemaphore(max(1, int(os.environ.get("PEAKCUT_ASR_REMOTE_INFLIGHT", "6"))))
-_remote_down_until = 0.0
-_remote_lacks: dict = {}       # language -> until when: the card's machine has no model for it, so it is done here
 
 
 def model_ready(lang: str = fetch_model.DEFAULT) -> bool:
@@ -214,11 +198,6 @@ def _take(lang: str = fetch_model.DEFAULT, wait: bool = True):
     return p.free.get() if wait else None
 
 
-def _take_now(lang: str = fetch_model.DEFAULT):
-    """A copy of the model if one is free (or can still be made) this instant, else None."""
-    return _take(lang, wait=False)
-
-
 def _give_back(rec, lang: str):
     _pool(lang).free.put(rec)
 
@@ -308,39 +287,9 @@ def decode_pieces(pieces: list, rec=None, lang: str = fetch_model.DEFAULT) -> li
     return [(list(st.result.tokens), [float(t) for t in st.result.timestamps]) for st in streams]
 
 
-class RemoteLacks(Exception):
-    """The card's machine has no model for this language (or is an older one that only knows English)."""
-
-
-def _remote_ok(lang: str = fetch_model.DEFAULT) -> bool:
-    return bool(REMOTE) and time.time() >= max(_remote_down_until, _remote_lacks.get(lang, 0.0))
-
-
-def _decode_remote(pieces: list, lang: str = fetch_model.DEFAULT) -> list:
-    """The same, on the machine with the graphics card. Audio goes as 16-bit sound, the answer comes back as text."""
-    import httpx
-    raw = [np.clip(seg * 32768.0, -32768, 32767).astype("<i2") for seg in pieces]
-    r = httpx.post(REMOTE + "/decode", content=b"".join(x.tobytes() for x in raw), timeout=httpx.Timeout(120, connect=4),
-                   headers={"Authorization": "Bearer " + REMOTE_TOKEN, "X-Lens": ",".join(str(len(x)) for x in raw),
-                            "X-Lang": lang, "Content-Type": "application/octet-stream"})
-    if r.status_code == 409:
-        raise RemoteLacks(lang)
-    r.raise_for_status()
-    body = r.json()
-    # An older machine ignores the language and would answer in English: only trust an answer that says which
-    # language it was made in. (English is safe either way: that is what an older machine has.)
-    if body.get("lang", fetch_model.DEFAULT) != lang:
-        raise RemoteLacks(lang)
-    got = body["pieces"]
-    if len(got) != len(pieces):
-        raise ValueError("wrong number of pieces came back")
-    return [(p["tokens"], p["timestamps"]) for p in got]
-
-
 def transcribe(audio: np.ndarray, on_progress=None, lang: str = fetch_model.DEFAULT) -> list:
     """Returns [{'w': word, 's': start_sec, 'e': end_sec}, ...] for the whole audio, heard as `lang`.
     Speech is cut at quiet moments into 12-24 s pieces; silent pieces are skipped."""
-    global _remote_down_until
     lang = lang if fetch_model.known(lang) else fetch_model.DEFAULT
     words = []
     todo = []
@@ -349,42 +298,12 @@ def transcribe(audio: np.ndarray, on_progress=None, lang: str = fetch_model.DEFA
         if len(seg) < 4800 or float(np.sqrt((seg ** 2).mean())) < 0.003:
             continue  # silence: skip, saves time and avoids made-up words
         todo.append((a, b, seg))
-    remote = _remote_ok(lang)
-    size = max(1, REMOTE_BATCH if remote else BATCH)
+    size = max(1, BATCH)
     groups = [todo[i:i + size] for i in range(0, len(todo), size)]
     done = [0]
 
     def decode(group):
-        global _remote_down_until
-        segs = [seg for _, _, seg in group]
-        got = None
-        while got is None:
-            # whichever is free first: a place on the card's machine, or a copy of the model on this one
-            if remote and _remote_ok(lang) and REMOTE_SLOTS.acquire(blocking=False):
-                try:
-                    got = _decode_remote(segs, lang)
-                except RemoteLacks:   # no model there for this language: done here for a while, English unaffected
-                    _remote_lacks[lang] = time.time() + 600
-                except Exception:  # noqa: BLE001 - the card's machine is away or busy: these pieces are done here
-                    _remote_down_until = time.time() + 60
-                finally:
-                    REMOTE_SLOTS.release()
-                continue
-            rec = _take_now(lang)
-            if rec is None and not (remote and _remote_ok(lang)):
-                rec = _take(lang)                            # nothing else to wait for: wait for a copy here
-            if rec is not None:
-                got = []
-                step = max(1, BATCH)
-                try:
-                    for i in range(0, len(segs), step):
-                        got += decode_pieces(segs[i:i + step], rec, lang)
-                        rec = None if i + step >= len(segs) else _take(lang)
-                except Exception:
-                    got = None
-                    raise
-                continue
-            time.sleep(0.02)
+        got = decode_pieces([seg for _, _, seg in group], _take(lang), lang)
         out = [_words(tok, ts, a, b) for (a, b, _), (tok, ts) in zip(group, got)]
         done[0] += 1
         if on_progress:
@@ -393,7 +312,7 @@ def transcribe(audio: np.ndarray, on_progress=None, lang: str = fetch_model.DEFA
 
     # Pieces are independent, so they go to every copy of the model that is free: a video alone on the server
     # uses all of it, and several videos share it piece by piece. The words come back in order.
-    workers = REMOTE_PARALLEL if remote else COPIES
+    workers = COPIES
     if workers > 1 and len(groups) > 1:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(min(workers, len(groups)), thread_name_prefix="asr") as ex:

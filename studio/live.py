@@ -125,13 +125,12 @@ def active_for(cid):
     return next((s for s in active_mine() if s.job["creator"] == cid), None)
 
 
-def follow_campaign(c: dict):
-    """A creator's settings or campaign changed: their running recording follows from its next clip on (the campaign
-    in use, with its look, hashtags and rules). Clips already made keep theirs."""
+def follow_settings(c: dict):
+    """A creator's settings changed: their running recording follows from its next clip on. Clips already made keep
+    theirs."""
     s = active_for(c["id"])
     if s:
-        s.job["campaign"] = c.get("campaign_use") or ""
-        s.settings = creators.settings_for(c, s.job["campaign"])
+        s.settings = creators.settings_for(c)
         if hasattr(s, "regroup"):
             s.regroup()
         jobs.save(s.job)
@@ -158,8 +157,7 @@ class Session:
     TROUBLE_STOP = 300       # seconds of the sound not being readable before a recording gives up, saying why
 
     def __init__(self, job, settings):
-        # the creator's settings, with the result rules of the campaign this recording is for on top
-        self.job, self.settings = job, creators.settings_for(settings, job.get("campaign"))
+        self.job, self.settings = job, creators.settings_for(settings)
         self.dir = Path(job["dir"])
         self.buf = self.dir / "buffer"
         self.buf.mkdir(exist_ok=True)
@@ -1520,7 +1518,7 @@ def start_session(creator: dict, url=None) -> dict:
         raise ValueError("This creator is already being recorded.")
     from . import fetch_model, tools
     lang = creator.get("lang") if fetch_model.known(creator.get("lang")) else fetch_model.DEFAULT
-    if lang == fetch_model.DEFAULT and not transcribe.model_ready() and not transcribe.REMOTE:
+    if lang == fetch_model.DEFAULT and not transcribe.model_ready():
         raise ValueError("Recording isn't possible on this server yet: its speech model is missing.")
     if not media.site_allowed(url):
         raise ValueError("Channel links must be from YouTube, Twitch or Kick.")
@@ -1534,9 +1532,9 @@ def start_session(creator: dict, url=None) -> dict:
         raise ValueError("PeakCut is recording as many streams as it can right now. Try again in a little while.")
     if tools.missing():
         raise ValueError(tools.HELP)
-    if lang != fetch_model.DEFAULT and not transcribe.REMOTE and not fetch_model.ready(lang):
+    if lang != fetch_model.DEFAULT and not fetch_model.ready(lang):
         raise ValueError(f"This creator speaks {fetch_model.label(lang)}, and its speech model isn't on this computer "
-                         "yet. Add it in Settings → Speech models (an admin can do this), then start recording again.")
+                         "yet. Add it in Settings → Speech models, then start recording again.")
     job = jobs.create({"type": "live", "url": url, "name": f"{creator['name']} live"}, {}, enqueue=False,
                       creator=creator["id"], kind="live")
     job.update(status="live", stage="Connecting to the stream", lang=lang)

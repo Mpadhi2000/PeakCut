@@ -2,8 +2,7 @@
 is sent anywhere. Checks: without a key nothing changes; a wrong key is refused with a clear message and is not
 kept; a good key brings in the accounts and is never shown back; each request carries the key and the right fields;
 a clip goes through the post queue to Zernio and becomes posted with its link (or failed, with Zernio's reason);
-accounts connected directly are never touched; removing the key takes its accounts away; the .env key is ignored
-on a site with sign-in."""
+accounts connected directly are never touched; removing the key takes its accounts away."""
 import json, os, sys, tempfile, threading, time
 from urllib.parse import parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -89,10 +88,11 @@ threading.Thread(target=srv.serve_forever, daemon=True).start()
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-zernio-")
 os.environ["DATABASE_URL"] = ""
 os.environ["ZERNIO_API_URL"] = f"http://127.0.0.1:{srv.server_port}/v2"
-os.environ["ZERNIO_API_KEY"] = GOOD           # the owner's .env key: only for a site without sign-in
+os.environ["ZERNIO_API_KEY"] = ""
 os.environ["PEAKCUT_ZERNIO"] = "1"
 sys.path.insert(0, ".")
-from studio import accounts, auth, config, ctx, db, posting, zernio   # noqa: E402
+from people import person
+from studio import accounts, config, ctx, db, posting, zernio   # noqa: E402
 db.init()
 fails = []
 
@@ -109,15 +109,13 @@ def raises(fn, *a):
     return ""
 
 
-config.ACCOUNTS = True                        # a shared site: each person brings their own key
-u, _ = auth._create("zernio@example.com", "Z", password_hash="x")
+u = person("zernio@example.com")
 with ctx.as_user(u.id):
     # an account connected directly, the usual way: must never be touched by anything Zernio does
     accounts._put({"id": "direct1", "platform": "youtube", "name": "Direct channel", "added": time.time(), "token": "t"})
 
     st = zernio.status()
     check("without a key, Zernio is not ready", st["on"] and not st["ready"] and st["accounts"] == 0, str(st))
-    check("on a site with sign-in, the owner's .env key is not used for others", zernio.key() == "")
     err = raises(zernio.post, {"platform": "youtube", "zid": "x"}, Path("nope.mp4"), "t", "c", "public", [], "a1")
     check("posting without a key says to add one", "Add your Zernio API key" in err, err)
 
@@ -312,11 +310,11 @@ with ctx.as_user(u.id):
     check("removing the key takes its accounts away", not zernio.status()["ready"] and not any(a["via"] == "zernio" for a in left))
     check("removing the key leaves the direct account alone", [a["id"] for a in left] == ["direct1"], str(left))
 
-# a computer without sign-in: the owner's key from .env works
-config.ACCOUNTS = False
-with ctx.as_user(auth.local_user().id if hasattr(auth, "local_user") else u.id):
+# with no key pasted, the one in .env works
+os.environ["ZERNIO_API_KEY"] = GOOD; config._kept.clear()
+with ctx.as_user(u.id):
     st = zernio.status()
-    check("without sign-in, the .env key is used", st["ready"] and st["from_env"], str(st))
+    check("the .env key is used", st["ready"] and st["from_env"], str(st))
 config.ZERNIO_ON = False
 with ctx.as_user(u.id):
     check("PEAKCUT_ZERNIO=0 switches it off", not zernio.status()["ready"] and raises(zernio.save_key, GOOD) != "")

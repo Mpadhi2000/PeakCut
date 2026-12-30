@@ -3,7 +3,7 @@
     python tests/run.py
 
 Starts PeakCut on a spare port with an empty, temporary data folder, runs the tests against it, then stops it and
-deletes the folder. Your real data and your running server are never touched. No AI key is needed: the tests cover accounts, permissions, limits and the queue, not clip quality."""
+deletes the folder. Your real data and your running server are never touched. No AI key is needed: the tests cover limits, the queue and how clips are drawn, not clip quality."""
 import os
 import shutil
 import subprocess
@@ -22,9 +22,8 @@ def main() -> int:
     data = Path(tempfile.mkdtemp(prefix="peakcut-test-"))
     env = {**os.environ, "PEAKCUT_DATA": str(data), "PEAKCUT_PORT": str(PORT), "PEAKCUT_PUBLIC_URL": BASE,
            "PEAKCUT_HOST": "127.0.0.1", "PEAKCUT_AUTO_RELOAD": "0", "DATABASE_URL": "",
-           "PEAKCUT_ACCOUNTS": "1", "PEAKCUT_FETCH_MODEL": "0", "PEAKCUT_UPDATE_CHECK": "0",                   # these tests are about people signing in; tests/test_local.py covers the default
-           # nothing outside this machine is contacted: no AI, no email, no Google sign-in
-           "PEAKCUT_SMTP_HOST": "", "PEAKCUT_VERIFY_EMAIL": "1",   # the tests cover the confirm-your-email rule
+           "PEAKCUT_FETCH_MODEL": "0",
+           # nothing outside this machine is contacted: no AI, no Google app
            "GOOGLE_CLIENT_ID": "", "GOOGLE_CLIENT_SECRET": "", "GOOGLE_CLIENT_FILE": "", "PYTHONUNBUFFERED": "1",
            "PEAKCUT_AI_KEY": "", "PEAKCUT_AI_KEY_FILE": "", "PEAKCUT_AI_MODELS": "",
            "PEAKCUT_UPLOAD_PART_MB": "5", "PEAKCUT_MAX_UPLOAD_MB": "64"}
@@ -47,8 +46,7 @@ def main() -> int:
         else:
             print("The test server did not start.")
             return 1
-        runs = [("permissions", ["tests/test_permissions.py", BASE, str(ROOT), sys.executable]),
-                ("abuse and limits", ["tests/test_abuse.py", BASE, str(ROOT)]),
+        runs = [("abuse and limits", ["tests/test_abuse.py", BASE]),
                 ("queue under load", ["tests/test_load_queue.py", str(ROOT)]),
                 ("a day-long video in little memory", ["tests/test_longvideo.py"]),
                 ("deleting and bulk actions", ["tests/test_delete.py"]),
@@ -66,8 +64,6 @@ def main() -> int:
                 ("caption fonts: each bundled with its licence and really drawn", ["tests/test_fonts.py"]),
                 ("connecting YouTube, Instagram and TikTok", ["tests/test_connect.py"]),
                 ("every post credits the streamer", ["tests/test_credit.py"]),
-                ("the new-version notice", ["tests/test_updates.py"]),
-                ("updating a copy whose files were changed by hand", ["tests/test_update_own_changes.py"]),
                 ("no limits by default", ["tests/test_limits.py"]),
                 ("captions never overlap, stuck clips, sentence endings", ["tests/test_stuck.py"]),
                 ("ad breaks and frozen screens", ["tests/test_static.py"]),
@@ -79,14 +75,13 @@ def main() -> int:
                 ("recording time: the buffer knows where each piece sits", ["tests/test_live_times.py"]),
                 ("fresh installs: ffmpeg, the speech model, AI errors", ["tests/test_tools.py"]),
                 ("the storage folder: full drive, open, move", ["tests/test_storage.py"]),
-                ("security: visitor address, email addresses, Google sign-in, prompts", ["tests/test_hardening.py"]),
-                ("long logs, the machine monitor, failed recordings, admin day totals", ["tests/test_robustness.py"]),
-                ("speech models for other languages: Arabic, downloads, the second machine", ["tests/test_speech.py"]),
+                ("security: text from videos in prompts", ["tests/test_hardening.py"]),
+                ("long logs, the machine monitor, failed recordings", ["tests/test_robustness.py"]),
+                ("speech models for other languages: Arabic, downloads", ["tests/test_speech.py"]),
                 ("post text: write again with AI, edit, post without re-making", ["tests/test_post_text.py"]),
                 ("live recording stops and empty stream URLs", ["tests/test_live.py"]),
                 ("deleting keeps what was not asked for; a stopped stream is skipped", ["tests/test_keep_on_delete.py"]),
                 ("content schedule: by day, moved, posted now, owner only", ["tests/test_schedule.py"]),
-                ("a campaign posts its clips by itself: score, gap, daily limit", ["tests/test_campaign_autopost.py"]),
                 ("templates: ready-made and own, picked per video or streamer, old looks kept", ["tests/test_templates.py"]),
                 ("podcast split screen: two people stacked, one full, switching with the camera", ["tests/test_split.py"]),
                 ("Twitch ads are left out of recordings", ["tests/test_adskip.py"]),
@@ -96,12 +91,8 @@ def main() -> int:
                 ("YouTube limits wait instead of failing; videos gone from YouTube stop showing as posted", ["tests/test_yt_limits.py"]),
                 ("video quality follows the style", ["tests/test_quality.py"]),
                 ("the streamer's cam found by the AI on real frames, checked", ["tests/test_facecam_ai.py"]),
-                ("admin account list, any size", ["tests/test_admin_users.py"]),
-                ("feedback: seen on view, removable", ["tests/test_feedback.py"]),
                 ("channel links and auto-record back-off", ["tests/test_channel_links.py"]),
                 ("live always gives a clip, hand clips always titled", ["tests/test_live_floor.py"]),
-                ("live now: find a streamer, clip 24/7", ["tests/test_discover.py"]),
-                ("rising now: your streamers' fastest-growing new videos", ["tests/test_rising.py"]),
                 ("clip anyway when nothing was found", ["tests/test_clip_anyway.py"]),
                 ("yt-dlp errors in plain words", ["tests/test_friendly_errors.py"]),
                 ("live clips keep their footage while waiting", ["tests/test_live_buffer.py"]),
@@ -110,16 +101,12 @@ def main() -> int:
                 ("a live recording carries on through an app restart", ["tests/test_recorder_restart.py"]),
                 ("live recording without the recorder: drop, reconnect, end", ["tests/test_recorder_local.py"]),
                 ("a restart carries the same recording on: clock, transcript, clips", ["tests/test_recorder_resume.py"]),
-                ("campaign logo, tags and sentence titles", ["tests/test_campaign.py"]),
-                ("campaigns to earn from, read from Content Rewards", ["tests/test_campaigns.py"]),
-                ("each campaign's own result rules", ["tests/test_campaign_rules.py"]),
                 ("YouTube keeps working when it refuses this server", ["tests/test_youtube_routes.py"]),
                 ("cancelling a video while it is being made", ["tests/test_cancel.py"]),
-                ("the speech machine starts fresh when its memory fills", ["tests/test_asr_worker.py"]),
                 ("the AI hears each decided clip (Gemini only); chat speed on Kick too", ["tests/test_listen.py"]),
                 ("live recording gets past the opening ad, and says when it is stuck", ["tests/test_live_recovery.py"]),
                 ("updating from an older PeakCut: everything is still there", ["tests/test_upgrade.py"]),
-                ("the app icon and the updated message", ["tests/test_app_icon.py"]),
+                ("the app icon", ["tests/test_app_icon.py"]),
                 ("no working AI key, no clipping", ["tests/test_need_key.py"]),
                 ("models on this machine that think first; downloads retry a locked file", ["tests/test_local_models.py"]),
                 ("clip timestamps stay in order before ffmpeg runs", ["tests/test_clip_timestamps.py"]),

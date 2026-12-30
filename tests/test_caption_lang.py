@@ -5,7 +5,8 @@ match the lines changes nothing. No AI is called (it is stood in for)."""
 import os, sys, tempfile
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-lang-"); os.environ["DATABASE_URL"] = ""
 sys.path.insert(0, ".")
-from studio import auth, brain, creators, ctx, db, jobs   # noqa: E402
+from people import person
+from studio import brain, creators, ctx, db, jobs   # noqa: E402
 db.init()
 fails = []
 
@@ -61,7 +62,7 @@ check("a heading with a single Vietnamese-only letter is drawn in the Vietnamese
 check("a language that isn't on the list changes nothing", brain.translate_captions(said, "xx")[0] == said)
 
 # the language is kept per video and per streamer
-u, _ = auth._create("lang@example.com", "L", password_hash="x")
+u = person("lang@example.com")
 with ctx.as_user(u.id):
     j = jobs.create({"type": "file", "path": "", "name": "v.mp4"}, {"cap_lang": "es"}, enqueue=False)
     check("a video can pick its caption language", j["options"]["cap_lang"] == "es")

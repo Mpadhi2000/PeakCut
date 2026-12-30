@@ -9,7 +9,8 @@ os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-ai-")
 os.environ["DATABASE_URL"] = ""
 os.environ.update(PEAKCUT_AI_PROVIDER="gemini", PEAKCUT_AI_MODELS="model-a, model-b", PEAKCUT_AI_KEY="test-key-123456", PEAKCUT_AI_BASE_URL="")
 sys.path.insert(0, ".")
-from studio import ai, auth, brain, config, ctx, db, usage  # noqa: E402
+from people import person
+from studio import ai, brain, config, ctx, db, usage  # noqa: E402
 
 db.init()
 fails = []
@@ -103,8 +104,8 @@ os.environ["PEAKCUT_AI_KEY"] = "test-key-123456"
 config._kept.clear()
 
 # ---- the whole path: a call is made for a user and shows up in their usage, and only theirs
-u1, _ = auth._create("ai-one@example.com", "One", password_hash="x")
-u2, _ = auth._create("ai-two@example.com", "Two", password_hash="x")
+u1 = person("ai-one@example.com")
+u2 = person("ai-two@example.com")
 words = [{"w": f"word{i}", "s": i * 0.5, "e": i * 0.5 + 0.4} for i in range(120)]
 with ctx.as_user(u1.id):
     usage.set_context(None, "A test video")

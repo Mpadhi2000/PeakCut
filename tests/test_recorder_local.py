@@ -6,10 +6,11 @@ The "stream" is a tone rising 10 Hz every second, in two files (before and after
 model reports the second each piece of audio is from, as in test_recorder_restart.py."""
 import os, subprocess, sys, tempfile, threading, time
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-reclocal-")
-os.environ.update(DATABASE_URL="", PEAKCUT_RECORDER="0", PEAKCUT_VERIFY_EMAIL="0")
+os.environ.update(DATABASE_URL="", PEAKCUT_RECORDER="0")
 sys.path.insert(0, ".")
 import numpy as np   # noqa: E402
-from studio import alerts, auth, brain, capture, config, creators, ctx, db, jobs, live, transcribe   # noqa: E402
+from people import person
+from studio import alerts, brain, capture, config, creators, ctx, db, jobs, live, transcribe   # noqa: E402
 db.init()
 fails = []
 
@@ -79,7 +80,7 @@ live.Session._ai_check = lambda self, window=None, why=None: None
 alerts.notify = lambda *a, **k: None
 threading.Thread(target=jobs._live_worker, daemon=True).start()
 
-u, _ = auth._create("local@example.com", "local", password_hash="x")
+u = person("local@example.com")
 with ctx.as_user(u.id):
     c = creators.create({"name": "Tester", "channel": "https://kick.com/teststream"})
     job = live.start_session(c, "https://kick.com/teststream")

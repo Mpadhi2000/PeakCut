@@ -4,14 +4,15 @@ import os, subprocess, sys, tempfile, threading, time
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-live-"); os.environ["DATABASE_URL"] = ""
 sys.path.insert(0, ".")
 import yt_dlp
-from studio import auth, creators, ctx, db, jobs, live
+from people import person
+from studio import creators, ctx, db, jobs, live
 db.init()
 threading.Thread(target=jobs._live_worker, daemon=True).start()   # the live cleanup queue only runs when this is up
 fails = []
 def check(n, ok, x=""):
     print(("PASS " if ok else "FAIL ") + n + (f"  {x}" if x and not ok else "")); ok or fails.append(n)
 
-u, _ = auth._create("live@example.com", "Live", password_hash="x")
+u = person("live@example.com")
 TWITCH = "https://www.twitch.tv/somebody"
 
 # Test 1: yt-dlp answers live but gives no stream address

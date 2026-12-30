@@ -10,7 +10,8 @@ sys.path.insert(0, ".")
 from pathlib import Path  # noqa: E402
 from unittest.mock import patch  # noqa: E402
 
-from studio import auth, creators, ctx, db, jobs, posting, render  # noqa: E402
+from people import person
+from studio import creators, ctx, db, jobs, posting, render  # noqa: E402
 
 db.init()
 fails = []
@@ -27,7 +28,7 @@ check("it is short enough for the box", len(creators.clean_hook("x" * 200)) == 6
 check("nothing typed is nothing", creators.clean_hook(None) == "" and creators.clean_hook("   ") == "")
 check("what is typed reaches the picture whole", "@kai #ad" in "\n".join(render._hook_events(render._clean("Clipped from @kai #ad"), 10, 300)))
 
-u, _ = auth._create("bt@example.com", "Bt", password_hash="x")
+u = person("bt@example.com")
 with ctx.as_user(u.id):
     check("a video with no text asks the AI for one, as before", jobs.clean_options({}).get("hook_text") is None)
     check("the text given for a video is kept", jobs.clean_options({"hook_text": " SUBSCRIBE "})["hook_text"] == "SUBSCRIBE")

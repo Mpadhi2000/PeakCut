@@ -2,10 +2,11 @@
 silently when its sound can't be read: the card says why, and after a while the recording ends with the reason."""
 import os, subprocess, sys, tempfile, time
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-liverec-")
-os.environ.update(DATABASE_URL="", PEAKCUT_VERIFY_EMAIL="0")
+os.environ.update(DATABASE_URL="")
 sys.path.insert(0, ".")
 from pathlib import Path   # noqa: E402
-from studio import alerts, auth, creators, ctx, db, jobs, live, transcribe   # noqa: E402
+from people import person
+from studio import alerts, creators, ctx, db, jobs, live, transcribe   # noqa: E402
 db.init()
 fails = []
 
@@ -54,8 +55,8 @@ check("if it stays broken the recording ends with the reason", (job["status"], j
 check("...and the person is told", len(told) == 1 and "Tfue live" in told[0] and "stopped" in told[0])
 
 # ---- nothing is recorded where it could never be transcribed
-u, _ = auth._create("rec@example.com", "rec", password_hash="x")
-transcribe.model_ready, transcribe.REMOTE = (lambda: False), ""
+u = person("rec@example.com")
+transcribe.model_ready = lambda: False
 with ctx.as_user(u.id):
     c = creators.create({"name": "Tfue", "channel": "https://www.twitch.tv/tfue"})
     try:

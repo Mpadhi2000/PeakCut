@@ -388,22 +388,14 @@ def running_now() -> int:
 def create(source: dict, options: dict, enqueue=True, creator=None, kind="video") -> dict:
     jid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:10]
     c = creators.get(creator) if creator else None
-    asked = creators.campaign(c, (options or {}).get("campaign"))      # a video without a streamer can have one too
-    camp = ((options or {}).get("campaign") if asked and asked.get("ready", True) else (c or {}).get("campaign_use", "")) or ""
     if c:
         d = creators.root(c["id"]) / ("live" if kind == "live" else "videos") / jid
-        s = creators.settings_for(c, camp)          # a campaign's own result rules win over the creator's
+        s = creators.settings_for(c)
         base = {**DEFAULTS, **{k: s[k] for k in ("max_clips", "min_len", "max_len", "style", "layout", "captions", "lang") if k in s},
                 "hook_text": creators.clean_hook(s.get("hook_text")),
                 "description_text": creators.clean_description(s.get("description_text"))}
-        if s.get("focus"):
-            base["focus"] = s["focus"]
     else:
         d, base, creator = config.user_dir(ctx.uid()) / "jobs" / jid, dict(DEFAULTS), None
-        if camp and asked:                          # no streamer: the campaign's own result rules
-            base.update({k: asked["rules"][k] for k in ("max_clips", "min_len", "max_len", "style", "layout") if k in asked["rules"]})
-            if asked["rules"].get("focus"):
-                base["focus"] = asked["rules"]["focus"]
     d.mkdir(parents=True)
     if c:                                           # the streamer's caption language, unless the video picks its own
         base.update(cap_lang=c.get("cap_lang") or "")
@@ -427,9 +419,7 @@ def create(source: dict, options: dict, enqueue=True, creator=None, kind="video"
         opts["min_len"] = max(5, opts["max_len"] - 5)
     job = {"id": jid, "user": ctx.uid(), "kind": kind, "creator": creator, "dir": str(d), "created": time.time(), "source": source,
            "options": opts, "status": "queued", "stage": "Waiting", "progress": 0.0,
-           "title": source.get("name", ""), "uploader": "", "duration": 0, "clips": [], "error": None, "ai": {},
-           # the campaign this video or recording is clipped for: the creator's campaign in use, unless one is named
-           "campaign": camp}
+           "title": source.get("name", ""), "uploader": "", "duration": 0, "clips": [], "error": None, "ai": {}}
     with _lock:
         _jobs[jid] = job
         _by_user.setdefault(job["user"], {})[jid] = job
@@ -802,10 +792,9 @@ def _draw_key(job, clip) -> str:
     its wider drawing needs nothing drawn again."""
     o = job.get("options") or {}
     who = creators.get(job["creator"]) if job.get("creator") else None
-    extras = creators.clip_extras(who, job.get("campaign")) if (who or job.get("campaign")) else None
     tl = ((who or {}).get("cap_lang") if job.get("kind") == "live" else o.get("cap_lang")) or ""
     return json.dumps([clip.get(k) for k in ("look", "style", "layout", "template", "hook", "captions", "highlight_words")]
-                      + [tl, extras], sort_keys=True, default=str)
+                      + [tl], sort_keys=True, default=str)
 
 
 def can_cut(job, clip) -> bool:
@@ -887,7 +876,7 @@ def _drawn_words(job, clip) -> list:
 
 
 def _draw_layer(job, clip, progress=lambda p: None):
-    """The clip's plain picture (no captions, heading or campaign extras), kept as <id>-raw.mp4 for the Studio to
+    """The clip's plain picture (no captions or heading), kept as <id>-raw.mp4 for the Studio to
     draw over, with the words and the places the captions and heading go."""
     d = Path(job["dir"]) / "clips"
     off = clip.get("src_offset", 0.0)
@@ -963,26 +952,12 @@ def layer_prog(jid, cid) -> dict:
     return dict((clip or {}).get("layer_prog") or {"p": 0.02, "step": ""})
 
 
-def campaign_extras(job) -> dict:
-    if not job:
-        return {}
-    try:
-        who = creators.get(job["creator"]) if job.get("creator") else None
-        return creators.clip_extras(who, job.get("campaign")) if (who or job.get("campaign")) else {}
-    except Exception:  # noqa: BLE001 - no campaign things
-        return {}
-
-
 def layers_info(jid, cid) -> dict:
     """What the Studio draws its caption and heading layers from: the words, and where they and the heading go."""
     job, clip = _clip_of(jid, cid)
     lay = (clip or {}).get("layers") or {}
-    ex = campaign_extras(job)
-    lg = ex.get("logo") if ex.get("logo") and Path(ex["logo"].get("path", "")).is_file() else None
-    camp = {**({"logo": {"pos": lg.get("pos"), "size": lg.get("size"), "box": lg.get("box"), "ext": Path(lg["path"]).suffix.lower()}} if lg else {}),
-            **({"note": ex["note"], "note_box": ex.get("note_box")} if ex.get("note") else {})}
     return {"file": lay.get("file"), "hook_y": lay.get("hook_y"), "cap_y": lay.get("cap_y"), "words": lay.get("words") or [],
-            "words_made": lay.get("words") or [], "hook_edit": {}, "campaign": camp}
+            "words_made": lay.get("words") or [], "hook_edit": {}}
 
 
 def studio_look(clip, lay) -> bool:
@@ -1178,13 +1153,11 @@ def _render_one(job, clip, words):
         local["hook"] = (clip.get("hook") or "") if script else roman.to_roman(clip.get("hook") or "")
         near = [dict(w, s=w["s"] - off, e=w["e"] - off) for w in (raw if script or not raw else roman.words(raw))]
         who = creators.get(job["creator"]) if job.get("creator") else None
-        if who or job.get("campaign"):   # its campaign's hashtags first, the campaign's logo and small text on the video
-            clip["hashtags"] = creators.with_tags(who, clip.get("hashtags"), job.get("campaign"))
-        extras = creators.clip_extras(who, job.get("campaign")) if (who or job.get("campaign")) else None
+        extras = None
         if isinstance(clip.get("look"), dict) and clip["look"].get("cam"):       # a style with the streamer's cam
             box = clip["look"].get("cam_src") or _cam_box(job, who, src)          # drawn on the style, else found
             if box:
-                extras = {**(extras or {}), "cam": box}
+                extras = {"cam": box}
         need, got_h = int((job.get("options") or {}).get("quality") or 1080), int(job.get("height") or 0)
         clip["soft"] = bool(got_h and need > 1080 and got_h < need / 2)     # e.g. a 720p video with a zoomed-in cam
         # Drawn with some seconds either side (where its captions are known), then the clip cut out of that: a later
@@ -1728,12 +1701,12 @@ def _run_job(job):
         _set(job, status="running", stage="Getting the audio", progress=0.03, error=None, clips=[], ai={}, done_blocks=0)
     speech = o.get("lang") if fetch_model.known(o.get("lang")) else fetch_model.DEFAULT   # the language spoken
     if not forcing:
-        if speech == fetch_model.DEFAULT and not transcribe.model_ready() and not transcribe.REMOTE:
+        if speech == fetch_model.DEFAULT and not transcribe.model_ready():
             _set(job, stage="Getting the speech model (one time, about 480 MB)")
             fetch_model.ensure()
             _set(job, stage="Getting the audio")
         could_borrow = src["type"] == "url" and config.YT_TRANSCRIPT and media.is_youtube(src["url"])
-        if speech != fetch_model.DEFAULT and not transcribe.REMOTE and not could_borrow and fetch_model.status(speech) == "missing":
+        if speech != fetch_model.DEFAULT and not could_borrow and fetch_model.status(speech) == "missing":
             fetch_model.ensure(speech, start=False)      # says what to do, before any time is spent on the download
     fetch = ThreadPoolExecutor(1)
     video = None
@@ -1856,7 +1829,7 @@ def _run_job(job):
     # for the language YouTube says was spoken (English always; others once they are downloaded).
     yt_code = (yt[1].lower().split("-")[0] if yt else "")
     yt_model = yt_code if fetch_model.known(yt_code) and (yt_code == fetch_model.DEFAULT or fetch_model.ready(yt_code)) else ""
-    if not yt and not forcing and speech != fetch_model.DEFAULT and not transcribe.REMOTE and not fetch_model.ready(speech):
+    if not yt and not forcing and speech != fetch_model.DEFAULT and not fetch_model.ready(speech):
         if fetch_model.state[speech]["doing"]:
             _set(job, stage=f"Waiting for the {fetch_model.label(speech)} speech model to finish downloading")
         fetch_model.ensure(speech, start=False)      # waits for a download already running, else says what to do

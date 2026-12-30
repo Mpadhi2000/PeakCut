@@ -1,18 +1,19 @@
 """Things that must keep working when something goes wrong or grows large: the creator activity log, the machine
-monitor on a system it cannot fully measure, a recording whose ffmpeg cannot start, and the admin day totals.
+monitor on a system it cannot fully measureand a recording whose ffmpeg cannot start.
 Runs against the code directly, with its own empty data folder: nothing outside it is touched."""
 import os, sys, tempfile, threading, time
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-robust-"); os.environ["DATABASE_URL"] = ""
 sys.path.insert(0, ".")
 import sqlalchemy as sa
-from studio import admin, auth, creators, ctx, db, jobs, live, load
+from people import person
+from studio import creators, ctx, db, jobs, live, load
 db.init()
 fails = []
 def check(n, ok, x=""):
     print(("PASS " if ok else "FAIL ") + n + (f"  {x}" if x else "")); ok or fails.append(n)
 
 # ---------------------------------------------------------------- the creator activity log
-a, _ = auth._create("a@example.com", "A", password_hash="x")
+a = person("a@example.com")
 with ctx.as_user(a.id):
     c = creators.create({"name": "Streamer"})
     check("a creator with no log file reads as empty", creators.read_log("nobody") == [])
@@ -83,19 +84,6 @@ class Fake:
 f = Fake()
 live.Session._ingest(f)
 check("a recording that fails to start is marked ended, with the reason", f.ended and "Recording stopped" in f.job.get("error", ""), str(f.job))
-
-# ---------------------------------------------------------------- the admin day totals
-def noon(days_ago):      # midday of that calendar day, so no row sits near a day's edge
-    day = time.strftime("%Y-%m-%d", time.localtime(time.time() - days_ago * 86400))
-    return day, time.mktime(time.strptime(day, "%Y-%m-%d")) + 12 * 3600
-(today, t0), (yday, t1), (d3, t3), (_old, t40) = noon(0), noon(1), noon(3), noon(40)
-with db.engine.begin() as cn:
-    for t, tin, tout in ((t0, 10, 5), (t0, 1, 1), (t1, 100, 0), (t3, 7, 3), (t40, 999, 999)):
-        cn.execute(db.usage.insert().values(user_id=a.id, t=min(t, time.time() - 1), tokens_in=tin, tokens_out=tout, purpose="x", creator=None, place=""))
-daily = {d["day"]: d for d in admin.overview()["daily"]}
-check("the day totals add up per day", (daily[today]["calls"], daily[today]["tokens"]) == (2, 17) and (daily[yday]["calls"], daily[yday]["tokens"]) == (1, 100)
-      and (daily[d3]["calls"], daily[d3]["tokens"]) == (1, 10), str((daily[today], daily[yday], daily[d3])))
-check("a call older than the window is not counted", sum(d["calls"] for d in daily.values()) == 4, str(sum(d["calls"] for d in daily.values())))
 
 # ---------------------------------------------------------------- option values too big to count are refused, not a crash
 # 1e999 is valid JSON and parses to float inf, and a 400-digit integer is valid JSON too. Both used to

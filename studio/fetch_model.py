@@ -79,7 +79,7 @@ def ensure(lang: str = DEFAULT, start: bool = True) -> None:
         if ready(lang):
             return
         raise RuntimeError(f"{label(lang)} needs its speech model, which isn't on this computer yet. "
-                           "Add it in Settings → Speech models (an admin can do this), then try again.")
+                           "Add it in Settings → Speech models, then try again.")
     with _locks[lang]:
         if not ready(lang):
             _fetch(lang)

@@ -1,35 +1,27 @@
 """PeakCut web server. Run with:  python -m studio.server
 
-Public pages:  /  /login  /signup          The app:  /app  (signed-in users only)
-Everything under /api, /media and /oauth needs a session, except /api/auth/* and /api/public."""
-import contextlib
-import hashlib
-import hmac
-import ipaddress
+The app is at /app. There is no sign-in: whoever opens it on this computer is its owner."""
 import json
 import os
 import re
 import shutil
 import threading
 import time
-import traceback
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import urlparse
 
 import sqlalchemy as sa
 import uvicorn
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
 import asyncio
 import tempfile
 from . import clipstudio
-from . import admin as admins
-from . import campaigns, discover, rising, zernio
-from . import account, load, shortcut, updates
+from . import account, load, shortcut, zernio
 from . import (accounts, ai, alerts, auth, brain, config, creators, ctx, db, jobs, live, media, posting,
-               profiles, render, safe, templates, transcribe, usage)
+               profiles, render, safe, templates, usage)
 
 from . import tools as _tools  # noqa: E402
 
@@ -43,15 +35,11 @@ def _quiet(fn):
 
 app = FastAPI(title="PeakCut", docs_url=None, redoc_url=None, openapi_url=None)
 WEB = config.ROOT / "web"
-OPEN = ("/api/auth/", "/pub/", "/api/public", "/auth/google/", "/auth/verify", "/brand/", "/assets/", "/webhooks/meta/", "/healthz", "/favicon.ico", "/robots.txt", "/sitemap.xml")
-PAGES = {"/": "landing.html", "/login": "auth.html", "/signup": "auth.html", "/reset": "reset.html",
-         "/privacy": "legal.html", "/terms": "legal.html", "/acceptable-use": "legal.html",
-         "/data-deletion": "legal.html"}
 VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".ts", ".flv"}
 CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
        "font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; "
        "frame-src https://player.twitch.tv https://www.youtube-nocookie.com https://player.kick.com; "
-       "frame-ancestors 'none'; base-uri 'self'; form-action 'self' https://accounts.google.com")
+       "frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 
 
 BOOT = f"{int(time.time()) % 100000:x}"     # part of every sync token, so pages reload their data after a restart
@@ -63,35 +51,9 @@ async def _more_threads():
     anyio.to_thread.current_default_thread_limiter().total_tokens = int(config.env("PEAKCUT_REQUEST_THREADS", "64"))
 
 
-def _tell_release():
-    """Every account that existed before this start gets one bell notice about the new release (once: its ref is
-    the release). Pages opened before the update show it too, as their usual notice pop-up, and its link reloads
-    the page onto the new version."""
-    from . import notices
-    time.sleep(20)
-    try:
-        with db.engine.connect() as c:
-            ids = [r[0] for r in c.execute(sa.select(db.users.c.id).where(db.users.c.disabled == sa.false(), db.users.c.created_at < STARTED))]
-        for uid in ids:
-            notices.add(uid, "update", "PeakCut has been updated", "Tap to see what's new.", "/whats-new", ref="release:" + config.RELEASE)
-    except Exception:  # noqa: BLE001
-        traceback.print_exc()
-
-
-STARTED = time.time()
-
-
-@app.get("/whats-new")
-def whats_new_page():
-    """A full page load onto the new version, then its updates (a page from before the update follows this link)."""
-    return RedirectResponse("/app/updates", 303)
-
-
 @app.on_event("startup")
 def _startup():
     db.init()
-    if config.RELEASE_NOTICE:
-        threading.Thread(target=_tell_release, daemon=True).start()
     for f in (config.TMP_DIR / "uploads").glob("*"):      # uploads cut short by a restart
         try:
             f.unlink()
@@ -100,20 +62,17 @@ def _startup():
     render.install_fonts()
     if _tools.missing():
         print("\n  " + _tools.HELP + "\n", flush=True)
-    if not transcribe.REMOTE and config.env("PEAKCUT_FETCH_MODEL", "1") != "0":     # the speech model: fetched now, in the background, if it was never downloaded
+    if config.env("PEAKCUT_FETCH_MODEL", "1") != "0":     # the speech model: fetched now, in the background, if it was never downloaded
         from . import fetch_model
         threading.Thread(target=lambda: _quiet(fetch_model.ensure), daemon=True).start()
     jobs.start()
     live.start()
     posting.start()
-    updates.note_version(used_before=any(config.USERS_DIR.glob("*/*")))
-    updates.start(idle=_nothing_running)   # looks for a newer PeakCut every minute, in the background
-    discover.warm_up()
 
 
 # ================================================================ the gate: who is asking, and are they allowed
 class Gate:
-    """Runs before every request: finds the signed-in user, blocks what needs sign-in, blocks cross-site form
+    """Runs before every request: only lets PeakCut's own address in, blocks cross-site form
     posts, caps upload size and adds security headers."""
 
     def __init__(self, app):
@@ -134,18 +93,16 @@ class Gate:
             if not _from_here(req):
                 return await deny(403, "Cross-site requests are not allowed.")
             # Only the upload may be big. Everything else is a small form, and is cut off at 256 KB whatever its
-            # headers claim, so nobody can fill the server's memory by posting junk (signed in or not).
+            # headers claim, so nobody can fill the server's memory by posting junk.
             piece = method == "PUT" and path.startswith("/api/upload/")
             cap = ((min(config.MAX_UPLOAD_MB, config.UPLOAD_PART_MB) if piece else config.MAX_UPLOAD_MB) + 8) * 1024 * 1024 \
                 if path == "/api/upload" or piece else 256 * 1024
-            if method == "POST" and path.endswith("/logo") and path.startswith(("/api/my-campaigns/", "/api/creators/")):
-                cap = 26 * 1024 * 1024          # a campaign's logo: a picture, a GIF or a short video (MAX_LOGO_MB)
             if method == "POST" and path.startswith("/api/jobs/") and path.endswith(("/studio/music", "/studio/image")):
                 cap = 42 * 1024 * 1024          # a song or a picture for a clip's Studio
             try:
                 if int(req.headers.get("content-length") or 0) > cap:
                     return await deny(413, f"That file is too big. The limit is {config.MAX_UPLOAD_MB} MB." if path == "/api/upload"
-                                      else "That logo is too big. The limit is 25 MB." if path.endswith("/logo") else "That request is too large.")
+                                      else "That request is too large.")
             except ValueError:
                 return await deny(400, "Bad request.")
             seen, inner_receive = 0, receive
@@ -159,58 +116,23 @@ class Gate:
                         raise HTTPException(413, "That request is too large.")
                 return m
 
-        is_open = path in PAGES or any(path.startswith(p) for p in OPEN)
-        admin_area = path == "/admin" or path.startswith(("/admin/", "/api/admin/"))
-        if config.ACCOUNTS:
-            cookie = req.cookies.get(auth.COOKIE, "")
-            user = auth._sess.get(auth._h(cookie)) if cookie and not admin_area else None      # remembered: no database, no thread hop
-            user = user[1] if user and time.time() - user[0] < auth.SESS_FOR else (
-                await run_in_threadpool(auth.user_for, cookie, admin_area) if cookie else None)
-        else:
-            # No sign-in: whoever opens the page is the owner. Because nothing else stands in the way, the page
-            # must have been asked for by its real address (a number, "localhost", or the address in settings),
-            # so another website cannot reach it through a made-up name that points at this machine.
-            if not _own_address(req.headers.get("host", "")):
-                return await deny(403, "Open PeakCut by its own address.")
-            if path == "/" or path == "/reset" or path.startswith("/auth/"):
-                return await deny(303, "", redirect="/app")
-            if path.startswith("/api/auth/") and path != "/api/auth/me":
-                return await deny(404, "Not Found")
-            user = auth._local or await run_in_threadpool(auth.local_user)
-        if admin_area:
-            # The admin area does not exist for anyone else: same "not found" whether signed out or a normal user.
-            if not user or not user.is_admin:
-                return await deny(404, "Not Found")
-            if method not in ("GET", "HEAD"):
-                # changes must come from our own pages: the browser has to say so, and it has to match
-                if not _from_here(req, must_say=True):
-                    return await deny(403, "Cross-site requests are not allowed.")
-        if not user and not is_open:
-            if path == "/app" or path.startswith("/app/"):
-                return await deny(401, "", redirect="/login")
-            return await deny(401, "Please sign in.")
-        if user and not user.is_admin and not admin_area and not await run_in_threadpool(_confirmed, user.id):
-            # an account whose email is not confirmed yet gets nowhere: the app sends it back to sign in, where it
-            # is told to confirm; the rest answers "confirm your email first"
-            if path == "/app" or path.startswith("/app/"):
-                return await deny(303, "", redirect="/login?confirm=1")
-            if not is_open:
-                return await deny(403, "Confirm your email first. We sent you a link.")
-            user = None if path in ("/login", "/signup") else user
-        if user and path in ("/login", "/signup"):
+        # No sign-in: whoever opens the page is the owner. Because nothing else stands in the way, the page must have
+        # been asked for by its real address (a number, "localhost", or the address in settings), so another website
+        # cannot reach it through a made-up name that points at this machine.
+        if not _own_address(req.headers.get("host", "")):
+            return await deny(403, "Open PeakCut by its own address.")
+        if path == "/":
             return await deny(303, "", redirect="/app")
-        scope.setdefault("state", {})["user"] = user
-        if user and path in ("/api/upload", "/api/upload/start") and method == "POST":
-            # decided before a single byte of the file is accepted: verified, has a free slot, has disk space
+        user = auth._local or await run_in_threadpool(auth.local_user)
+        if path in ("/api/upload", "/api/upload/start") and method == "POST":
+            # decided before a single byte of the file is accepted: has a free slot, has disk space
             def allowed():
                 with ctx.as_user(user.id):
-                    _need_verified(); _job_slots(); _quota()                     # noqa: E702
+                    _job_slots(); _quota()                     # noqa: E702
             try:
                 await run_in_threadpool(allowed)
             except HTTPException as e:
                 return await deny(e.status_code, e.detail)
-        if user and path.startswith("/api/") and not auth.seen_recently(user.id):
-            await run_in_threadpool(auth.touch, user.id)
 
         unchanged = False
 
@@ -240,13 +162,13 @@ class Gate:
                     # redirects and errors are never kept by a CDN: a "not found" for a clip that is still being
                     # made, or a sign-in redirect, must not be shown to anyone later
                     h.append((b"cache-control", b"private, no-store"))
-                if path.startswith(("/app", "/admin", "/api/", "/auth/", "/reset", "/media/")):
+                if path.startswith(("/app", "/api/", "/media/")):
                     h.append((b"x-robots-tag", b"noindex, nofollow"))
             await send(message)
 
-        token = ctx._uid.set(user.id if user else None)
+        token = ctx._uid.set(user.id)
         try:
-            if user and path == "/api/sync" and method == "GET":
+            if path == "/api/sync" and method == "GET":
                 # By far the most common request. When nothing of this user's changed it is answered right here:
                 # no worker thread, no database, no disk. Anything else falls through to the normal route.
                 quick = _sync_unchanged(req.query_params.get("v", ""))
@@ -303,76 +225,7 @@ class HeadAsGet:
 app.add_middleware(HeadAsGet)
 
 
-# Cloudflare's published address ranges (cloudflare.com/ips). PEAKCUT_CDN_RANGES replaces them if they ever change.
-_CDN_RANGES = None
-
-
-def _from_cdn(addr: str) -> bool:
-    global _CDN_RANGES
-    import ipaddress
-    if _CDN_RANGES is None:
-        ranges = config.env("PEAKCUT_CDN_RANGES") or (
-            "173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 "
-            "190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 "
-            "104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 "
-            "2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32")
-        _CDN_RANGES = [ipaddress.ip_network(r) for r in ranges.replace(",", " ").split()]
-    try:
-        ip = ipaddress.ip_address(addr)
-    except ValueError:
-        return False
-    return any(ip in n for n in _CDN_RANGES)
-
-
-# Private and local addresses: the only places a reverse proxy in front of PeakCut can sit.
-_PROXY_CIDRS = ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16",
-                "::1/128", "fc00::/7", "fe80::/10")
-_PROXY_RANGES = [ipaddress.ip_network(r) for r in _PROXY_CIDRS]
-
-
-def _trust_proxy() -> bool:
-    return (config.env("PEAKCUT_TRUST_PROXY") or "").strip().lower() not in ("", "0", "false", "no")
-
-
-def _valid_ip(text: str) -> str:
-    """The address as text if it really is an IP address, otherwise ""."""
-    try:
-        ip = ipaddress.ip_address(text)
-    except ValueError:
-        return ""
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
-    return str(ip)
-
-
-def _from_proxy(addr: str) -> bool:
-    clean = _valid_ip(addr)
-    if not clean:
-        return False
-    ip = ipaddress.ip_address(clean)
-    return any(ip in n for n in _PROXY_RANGES)
-
-
-def _ip(request: Request) -> str:
-    """The visitor's address, used for rate limits. The connection's own address, or the one the proxy in front
-    reports (PEAKCUT_TRUST_PROXY). If that connection comes from the CDN, the CDN's header names the real visitor
-    (PEAKCUT_CLIENT_IP_HEADER). The header is believed only when the CDN really sent the request, so nobody can
-    pick their own address by sending it themselves.
-
-    The proxy adds the address it saw at the END of X-Forwarded-For. Everything before that was written by the
-    visitor, so only the last entry is believed, and only when the connection came from a proxy on a private address."""
-    direct = request.client.host if request.client else ""
-    peer = direct
-    fwd = ",".join(request.headers.getlist("x-forwarded-for"))
-    if _trust_proxy() and fwd and _from_proxy(direct):
-        peer = _valid_ip(fwd.rsplit(",", 1)[-1].strip()) or direct
-    named = config.env("PEAKCUT_CLIENT_IP_HEADER")
-    if named and request.headers.get(named) and _from_cdn(peer):
-        return _valid_ip(request.headers[named].split(",")[0].strip()[:64]) or peer
-    return peer
-
-
-def _from_here(req, must_say=False) -> bool:
+def _from_here(req) -> bool:
     """Did this change come from PeakCut's own page, and not from another website?
 
     The browser's own answer is trusted first: it marks every request "same-origin" or not, and a web page cannot
@@ -383,7 +236,7 @@ def _from_here(req, must_say=False) -> bool:
         return True
     origin = (req.headers.get("origin") or "").rstrip("/").lower()
     if not origin:
-        return not must_say
+        return True
     return urlparse(origin).netloc == (req.headers.get("host") or "").lower() or origin == config.PUBLIC_URL.lower()
 
 
@@ -402,113 +255,11 @@ def _own_address(host: str) -> bool:
         return False
 
 
-def _me(request: Request):
-    return request.state.user
-
-
-def _confirmed(uid: str) -> bool:
-    try:
-        return auth.is_verified(uid)
-    except Exception:  # noqa: BLE001 - can't tell right now: let them in rather than lock everyone out
-        return True
-
-
-def _admin(request: Request):
-    """The signed-in admin, read from the database for this very request. Anyone else gets "not found"."""
-    u = getattr(request.state, "user", None)
-    if not u or not u.is_admin or u.disabled:
-        raise HTTPException(404)
-    return u
-
-
-def _need_verified():
-    if not auth.is_verified(ctx.uid()):
-        raise HTTPException(403, "Confirm your email first. We sent you a link when you signed up; you can send a new one from the banner at the top.")
-
-
 # ================================================================ pages
-def _page(name, shared=False):
+def _page(name):
     """A page. The browser keeps its copy and asks each time whether it has changed; when it has not, the answer
-    is a few bytes ("not modified") instead of the whole page again. Signed-in pages are never kept by anything
-    in between (a proxy or CDN), only by the person's own browser."""
-    return FileResponse(WEB / name, headers={"Cache-Control": ("public" if shared else "private") + ", no-cache"})
-
-
-_LANDING: dict = {}
-
-
-@app.get("/")
-def landing():
-    f = WEB / "landing.html"
-    m = f.stat().st_mtime
-    if _LANDING.get("m") != m:
-        html = f.read_text(encoding="utf-8").replace("{{SITE}}", config.PUBLIC_URL)
-        _LANDING.update(m=m, html=html, etag='"' + hashlib.md5(html.encode()).hexdigest() + '"')
-    # fresh for five minutes; after that a CDN or browser may show its copy while it quietly fetches the new one
-    return HTMLResponse(_LANDING["html"], headers={"Cache-Control": "public, max-age=300, stale-while-revalidate=86400",
-                                                   "ETag": _LANDING["etag"]})
-
-
-@app.get("/robots.txt")
-def robots():
-    return Response("User-agent: *\nAllow: /\nDisallow: /app\nDisallow: /api/\nDisallow: /auth/\nDisallow: /reset\nDisallow: /media/\n"
-                    f"\nSitemap: {config.PUBLIC_URL}/sitemap.xml\n", media_type="text/plain",
-                    headers={"Cache-Control": "public, max-age=86400"})
-
-
-@app.get("/sitemap.xml")
-def sitemap():
-    day = time.strftime("%Y-%m-%d")
-    pages = [("/", "1.0", "weekly"), ("/signup", "0.8", "monthly"), ("/login", "0.4", "monthly"), ("/terms", "0.3", "yearly"),
-             ("/privacy", "0.3", "yearly"), ("/acceptable-use", "0.2", "yearly")]
-    body = "".join(f"<url><loc>{config.PUBLIC_URL}{u}</loc><lastmod>{day}</lastmod><changefreq>{c}</changefreq>"
-                   f"<priority>{p}</priority></url>" for u, p, c in pages)
-    return Response('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
-                    + body + "</urlset>", media_type="application/xml", headers={"Cache-Control": "public, max-age=86400"})
-
-
-@app.get("/login")
-@app.get("/signup")
-def auth_page():
-    return _page("auth.html", shared=True)
-
-
-@app.get("/reset")
-def reset_page():
-    return _page("reset.html", shared=True)
-
-
-LEGAL = {
-    "privacy": ("Privacy Policy", "How PeakCut collects, uses and protects your data, including Google user data, cookies and your privacy rights."),
-    "terms": ("Terms of Service", "The terms for using PeakCut, the AI clipping tool for streams and videos: accounts, availability and liability."),
-    "acceptable-use": ("Acceptable Use Policy", "What you may and may not do with PeakCut, the AI stream clipping tool."),
-    "data-deletion": ("Data deletion", "How to remove your connected accounts and delete your PeakCut data."),
-}
-
-
-@app.get("/privacy")
-@app.get("/terms")
-@app.get("/acceptable-use")
-@app.get("/data-deletion")
-def legal_page(request: Request):
-    """Public, so Google's app review (and anyone) can read them. Business name, law and contact come from settings."""
-    import html as _h
-    page = request.url.path.strip("/")
-    title, desc = LEGAL[page]
-    contact = config.CONTACT_EMAIL
-    who = (f'<a href="mailto:{_h.escape(contact)}">{_h.escape(contact)}</a>' if contact
-           else "the contact details on our website")
-    name = _h.escape(config.LEGAL_NAME or "PeakCut")
-    law = (f"the laws of {_h.escape(config.LEGAL_COUNTRY)}" if config.LEGAL_COUNTRY
-           else "the laws of the country where PeakCut's operator is established")
-    out = (_LEGAL_HTML or (WEB / "legal.html").read_text(encoding="utf-8"))
-    for k, v in {"{{CONTACT}}": who, "{{PAGE}}": page, "{{PAGE_PATH}}": page, "{{SITE}}": _h.escape(config.PUBLIC_URL),
-                 "{{NAME}}": name, "{{LAW}}": law, "{{TITLE}}": title, "{{DESC}}": desc, "{{EXPIRY}}": ""}.items():
-        out = out.replace(k, v)
-    return HTMLResponse(out, headers={"Cache-Control": "public, max-age=3600"})
-
-
-_LEGAL_HTML = ""
+    is a few bytes ("not modified") instead of the whole page again."""
+    return FileResponse(WEB / name, headers={"Cache-Control": "private, no-cache"})
 
 
 @app.get("/app")
@@ -516,13 +267,6 @@ _LEGAL_HTML = ""
 def app_page(rest: str = ""):
     """Every app address (/app/videos, /app/creators/<id>/setup ...) is the same page; it shows the right view."""
     return _page("index.html")
-
-
-@app.get("/admin")
-@app.get("/admin/{rest:path}")
-def admin_page(request: Request, rest: str = ""):
-    _admin(request)
-    return _page("admin.html")
 
 
 def _nothing_running() -> bool:
@@ -540,8 +284,7 @@ def _nothing_running() -> bool:
 
 # ---------------------------------------------------------------- PeakCut as an app: an icon to open it, and closing it
 def _own_computer(request: Request):
-    _admin(request)
-    if config.ACCOUNTS or not _on_this_computer(request) or Path("/.dockerenv").exists():
+    if not _on_this_computer(request):
         raise HTTPException(409, "This only works on the computer PeakCut runs on.")
 
 
@@ -561,34 +304,6 @@ def app_quit(request: Request):
         raise HTTPException(409, "Something is still recording or being made. Stop it, or wait for it to finish.")
     threading.Timer(1.0, os._exit, args=(0,)).start()
     return {"ok": True}
-
-
-@app.post("/api/update/install")
-def update_install(request: Request):
-    _admin(request)
-    ok, why = updates.can_install()
-    if not ok:
-        raise HTTPException(409, why)
-    updates.install_soon()
-    return updates.state()
-
-
-@app.put("/api/update/auto")
-def update_auto(request: Request, body: dict = Body(...)):
-    _admin(request)
-    updates.set_auto(bool(body.get("on")))
-    return updates.state()
-
-
-@app.get("/api/update")
-def update_get(request: Request):
-    _admin(request)
-    return {**updates.state(), "found": updates.latest()}
-
-
-@app.get("/api/stars")
-def stars_get(fresh: bool = False):
-    return {"stars": updates.stars(fresh)}
 
 
 @app.get("/healthz")
@@ -611,221 +326,28 @@ def brand(name: str):
     return FileResponse(WEB / "brand" / name, headers={"Cache-Control": "public, max-age=604800, stale-while-revalidate=86400"})
 
 
-@app.get("/assets/{name}")
-def asset(name: str):
-    if not re.fullmatch(r"[\w\-]+\.js", name) or not (WEB / name).is_file():
-        raise HTTPException(404)
-    return FileResponse(WEB / name, media_type="text/javascript", headers={"Cache-Control": "public, max-age=86400, stale-while-revalidate=604800"})
-
-
 @app.get("/favicon.ico")
 def favicon():
     return RedirectResponse("/brand/favicon.svg", 308)
 
 
-# ================================================================ sign up, sign in, sign out
-@app.get("/api/public")
-def public_config():
-    from . import mailer
-    return {"google": auth.google_ready(), "mail": mailer.ready(), "verify_email": config.VERIFY_EMAIL}
-
-
-def _signed_in(request: Request, user, first: bool, redirect=None):
-    token = auth.start_session(user.id, _ip(request), request.headers.get("user-agent", ""))
-    resp = RedirectResponse(redirect, 303) if redirect else JSONResponse({"user": auth.public(user)})
-    resp.set_cookie(**auth.cookie_args(token))
-    return resp
-
-
-@app.post("/api/auth/signup")
-def signup(request: Request, body: dict = Body(...)):
-    try:
-        auth.throttle("signup:" + _ip(request), 8, 3600)
-        user, first = auth.signup(str(body.get("email", "")), str(body.get("password", "")), str(body.get("name", "")))
-    except auth.AuthError as e:
-        raise HTTPException(400, str(e))
-    if not auth.is_verified(user.id):
-        auth.send_verify(user)
-        return {"confirm": True, "email": user.email}        # not signed in: the email has to be confirmed first
-    return _signed_in(request, user, first)
-
-
-@app.post("/api/auth/resend-verification")
-def resend_verification(request: Request):
-    u = _me(request)
-    if not u:
-        raise HTTPException(401, "Please sign in.")
-    if auth.is_verified(u.id):
-        return {"verified": True}
-    try:
-        auth.throttle("verify:" + u.id, 3, 900)
-    except auth.AuthError:
-        raise HTTPException(429, "We've sent a few already. Check your spam folder, or try again in 15 minutes.")
-    from . import mailer
-    return {"sent": auth.send_verify(u), "mail_ready": mailer.ready()}
-
-
-@app.get("/auth/verify")
-def verify_email(request: Request, t: str = ""):
-    try:
-        auth.verify_link(t)
-    except auth.AuthError as e:
-        return RedirectResponse("/login?verify_error=" + quote(str(e)), status_code=303)
-    return RedirectResponse("/login?verified=1", status_code=303)
-
-
-@app.post("/api/auth/forgot")
-def forgot_password(request: Request, body: dict = Body(...)):
-    email = str(body.get("email", "")).strip().lower()
-    try:
-        auth.throttle("forgot-ip:" + _ip(request), 10, 3600)
-        auth.throttle("forgot:" + email, 3, 3600)
-    except auth.AuthError as e:
-        raise HTTPException(429, str(e))
-    auth.forgot(email)
-    return {"ok": True}   # the same answer whether or not the account exists
-
-
-@app.post("/api/auth/reset")
-def reset_password(request: Request, body: dict = Body(...)):
-    try:
-        auth.throttle("reset-ip:" + _ip(request), 20, 3600)
-        user = auth.reset_password(str(body.get("token", "")), str(body.get("password", "")))
-    except auth.AuthError as e:
-        raise HTTPException(400, str(e))
-    return _signed_in(request, user, False)
-
-
-@app.post("/api/auth/login")
-def login(request: Request, body: dict = Body(...)):
-    email = str(body.get("email", ""))
-    try:
-        auth.throttle("login-ip:" + _ip(request), 30, 600)
-        auth.throttle(f"login:{email.strip().lower()[:254]}:{_ip(request)}", 8, 600)
-        auth.throttle("login:" + email.strip().lower()[:254], 60, 600)
-        user = auth.login(email, str(body.get("password", "")))
-    except auth.AuthError as e:
-        raise HTTPException(400, str(e))
-    if not user.is_admin and not _confirmed(user.id):
-        try:                                            # a fresh link, a few at most
-            auth.throttle("verify:" + user.id, 3, 900)
-            auth.send_verify(user)
-        except auth.AuthError:
-            pass
-        return JSONResponse({"confirm": True, "email": user.email}, status_code=403)
-    return _signed_in(request, user, False)
-
-
-@app.post("/api/auth/logout")
-def logout(request: Request):
-    auth.end_session(request.cookies.get(auth.COOKIE, ""))
-    resp = JSONResponse({"ok": True})
-    resp.delete_cookie(auth.COOKIE, path="/")
-    return resp
-
-
-@app.get("/api/auth/me")
-def me(request: Request):
-    return {"user": auth.public(_me(request)) if _me(request) else None}
-
-
-@app.post("/api/auth/password")
-def change_password(request: Request, body: dict = Body(...)):
-    if not _me(request):
-        raise HTTPException(401, "Please sign in.")
-    try:
-        auth.throttle("pw:" + _me(request).id, 6, 600)
-        auth.change_password(_me(request).id, str(body.get("current", "")), str(body.get("new", "")),
-                             keep_token=request.cookies.get(auth.COOKIE, ""))
-    except auth.AuthError as e:
-        raise HTTPException(400, str(e))
-    return {"ok": True}
-
-
-@app.get("/auth/google/start")
-def google_start(next: str = "/app"):
-    if not auth.google_ready():
-        raise HTTPException(404)
-    url, state = auth.google_url(next)
-    resp = RedirectResponse(url)
-    # the sign-in can only be finished by the browser that started it
-    resp.set_cookie("g_state", state, max_age=900, httponly=True, samesite="lax", secure=config.HTTPS, path="/auth/google")
-    return resp
-
-
-@app.get("/auth/google/callback")
-def google_callback(request: Request, code: str = "", state: str = "", error: str = ""):
-    if error or not code or not state or not hmac.compare_digest(request.cookies.get("g_state", ""), state):
-        return RedirectResponse("/login?error=google", 303)
-    try:
-        auth.throttle("google:" + _ip(request), 30, 600)
-        user, first, nxt = auth.google_finish(code, state)
-    except auth.AuthError:
-        return RedirectResponse("/login?error=google", 303)
-    return _signed_in(request, user, first, redirect=nxt)
-
-
 # ================================================================ app status
 @app.get("/api/status")
-def status(request: Request):
+def status():
     from . import notices
-    me_ = _me(request)
-    return {"user": auth.public(me_), "update": updates.latest() if me_.is_admin else None, "updater": updates.state() if me_.is_admin and (updates.latest() or updates.auto_on()) else None,
-            "updated": updates.updated() if me_.is_admin else None, "accounts": config.ACCOUNTS, "disk_full": load.disk_full(), "no_ffmpeg": bool(_tools.missing()), "links": {"repo": config.REPO_URL, "follow": config.FOLLOW_URL, "support": config.SUPPORT_URL}, "ai": usage.brief(), "unread": notices.unread(),
-            "tour": not accounts.settings()["tour_done"], "ask_rating": _ask_rating(),
-            "youtube": accounts.youtube_ready(), "connect": {p: accounts.can_connect(p) and (accounts.app_open(p) or bool(getattr(me_, "is_admin", False))) for p in accounts.PLATFORM_NAMES}, "open": {p: accounts.can_connect(p) and accounts.app_open(p) for p in accounts.PLATFORM_NAMES}, "max_upload_mb": config.MAX_UPLOAD_MB, "upload_part_mb": config.UPLOAD_PART_MB, "max_batch": config.MAX_ACTIVE_JOBS_PER_USER,
+    return {"disk_full": load.disk_full(), "no_ffmpeg": bool(_tools.missing()), "ai": usage.brief(), "unread": notices.unread(),
+            "tour": not accounts.settings()["tour_done"],
+            "youtube": accounts.youtube_ready(), "connect": {p: accounts.can_connect(p) for p in accounts.PLATFORM_NAMES},
+            "max_upload_mb": config.MAX_UPLOAD_MB, "upload_part_mb": config.UPLOAD_PART_MB, "max_batch": config.MAX_ACTIVE_JOBS_PER_USER,
             "styles": {k: v["label"] for k, v in render.STYLES.items()}, "layouts": render.LAYOUTS, "speech": _speech_brief(),
             "cap_langs": brain.CAP_LANGS,
-            "waiting_posts": posting.waiting(), "posted_posts": posting.posted(), "release": config.RELEASE, "news_always": config.NEWS_ALWAYS,
-            "zernio": config.ZERNIO_ON}
+            "waiting_posts": posting.waiting(), "posted_posts": posting.posted(), "zernio": config.ZERNIO_ON}
 
 
 def _speech_brief() -> dict:
     """Which spoken languages can be transcribed here: for the language choice when adding a video."""
     from . import fetch_model
     return {k: {"label": m[0], "size_mb": m[3], "state": fetch_model.status(k)} for k, m in fetch_model.MODELS.items()}
-
-
-def _ask_rating() -> bool:
-    """Ask for stars once, after someone's 5th finished clip. Only on a site with accounts: on your own computer
-    there is nobody else to tell."""
-    if not config.ACCOUNTS or accounts.settings().get("rated"):
-        return False
-    try:
-        return sum(1 for j in jobs.list_jobs() for k in j.get("clips", []) if k.get("status") == "done") >= 5
-    except Exception:  # noqa: BLE001
-        return False
-
-
-@app.post("/api/rating")
-def send_rating(request: Request, body: dict = Body(...)):
-    from . import feedback
-    u = _me(request)
-    try:
-        auth.throttle("rating:" + u.id, 10, 3600)
-        if body.get("skip"):
-            accounts.save_settings({"rated": True})
-            return {"ok": True}
-        out = feedback.rate(u.id, body.get("stars", 0))
-        accounts.save_settings({"rated": True})
-        return out
-    except (feedback.Refused, ValueError, TypeError) as e:
-        raise HTTPException(400, str(e))
-    except auth.AuthError as e:
-        raise HTTPException(429, str(e))
-
-
-@app.post("/api/rating/{fid}")
-def send_rating_more(request: Request, fid: int, body: dict = Body(...)):
-    from . import feedback
-    u = _me(request)
-    try:
-        auth.throttle("rating:" + u.id, 10, 3600)
-        return {"ok": feedback.rate_more(u.id, fid, body.get("reasons") or [], str(body.get("text", "")))}
-    except feedback.Refused as e:
-        raise HTTPException(400, str(e))
-    except auth.AuthError as e:
-        raise HTTPException(429, str(e))
 
 
 # ================================================================ videos
@@ -934,12 +456,12 @@ def get_job(jid: str):
 
 
 @app.get("/api/preview")
-def link_preview(request: Request, url: str = ""):
+def link_preview(url: str = ""):
     url = url.strip()[:500]
     if not media.site_allowed(url):
         raise HTTPException(400, "Paste a full link to a YouTube, Twitch or Kick video.")
     try:
-        auth.throttle(f"preview:{_me(request).id}", 12, 60)
+        auth.throttle(f"preview:{ctx.uid()}", 12, 60)
     except auth.AuthError:
         raise HTTPException(429, "Too many links at once. Wait a moment.")
     try:
@@ -955,14 +477,14 @@ def link_preview(request: Request, url: str = ""):
 
 
 @app.get("/api/preview/frames")
-def link_frames(request: Request, url: str = ""):
+def link_frames(url: str = ""):
     """A link's length and pictures from along it, for the bar that picks the part to clip. Without them the video
     is simply clipped whole, so a failure here is an empty answer."""
     url = url.strip()[:500]
     if not media.site_allowed(url):
         raise HTTPException(400, "Paste a full link to a YouTube, Twitch or Kick video.")
     try:
-        auth.throttle(f"frames:{_me(request).id}", 20, 60)
+        auth.throttle(f"frames:{ctx.uid()}", 20, 60)
     except auth.AuthError:
         raise HTTPException(429, "Too many links at once. Wait a moment.")
     try:
@@ -981,7 +503,6 @@ def _need_ai():
 
 @app.post("/api/jobs")
 def create_from_link(body: dict = Body(...)):
-    _need_verified()
     _quota()
     _need_ai()                                   # no working AI key, no clipping
     _throttle("newjob:" + ctx.uid(), 30, 600)
@@ -1028,7 +549,6 @@ def _upload_name(raw) -> tuple:
 
 @app.post("/api/upload")
 def create_from_file(file: UploadFile = File(...), options: str = Form("{}"), creator: str = Form("")):
-    _need_verified()
     _need_ai()
     _job_slots()
     name, ext = _upload_name(file.filename)
@@ -1129,7 +649,6 @@ def _up_get(upid: str) -> dict:
 
 @app.post("/api/upload/start")
 def upload_start(body: dict = Body(...)):
-    _need_verified()
     _job_slots()
     _quota()
     _need_ai()                                   # no working AI key, no clipping
@@ -1205,7 +724,6 @@ async def upload_part(request: Request, upid: str, n: int):
 @app.post("/api/upload/{upid}/finish")
 def upload_finish(upid: str):
     meta = _up_get(upid)
-    _need_verified()
     d = _up_root() / f"up-{upid}"
     with _up_lock:                                    # two "finish" calls for one upload make one video, not two
         if not (d / "meta.json").is_file():
@@ -1481,30 +999,6 @@ def delete_creator(cid: str, keep_videos: int = 0):
     return r
 
 
-@app.post("/api/account/delete")
-def delete_my_account(request: Request, body: dict = Body(...)):
-    """Deletes the signed-in account and everything in it. The page asks for the email to be typed, so it cannot
-    happen by a stray click or a request the person did not mean to make."""
-    me_ = _me(request)
-    if str(body.get("confirm") or "").strip().lower() != me_.email.lower():
-        raise HTTPException(400, "Type your email address exactly to confirm.")
-    try:
-        account.delete_account(me_.id)
-    except account.Busy as e:
-        raise HTTPException(409, str(e))
-    resp = JSONResponse({"ok": True})
-    resp.delete_cookie(auth.cookie_args("x")["key"], path="/")
-    return resp
-
-
-def _clip_or_404(jid, cid):
-    job = _job_or_404(jid)
-    clip = next((c for c in job["clips"] if c["id"] == cid), None)
-    if not clip:
-        raise HTTPException(404, "No such clip")
-    return job, clip
-
-
 async def _studio_upload(job, file: UploadFile, max_mb: int, too_big: str) -> Path:
     fd, tmp = tempfile.mkstemp(prefix="studio-", suffix=".tmp", dir=str(Path(job["dir"]) / "clips"))
     size = 0
@@ -1562,17 +1056,6 @@ def studio_after(jid: str, cid: str, body: dict = Body(default={})):
         return clipstudio.put_after(job, clip, other_job, other)
     except ValueError as e:
         raise HTTPException(400, str(e))
-
-
-@app.get("/api/jobs/{jid}/clips/{cid}/campaign-logo")
-def clip_campaign_logo(jid: str, cid: str):
-    """The logo of the campaign this clip's video is in (the Studio shows it as a layer)."""
-    job, _clip = _clip_or_404(jid, cid)
-    lg = jobs.campaign_extras(job).get("logo") or {}
-    f = Path(lg.get("path", "")) if lg else None
-    if not f or not f.is_file():
-        raise HTTPException(404, "This clip has no campaign logo.")
-    return FileResponse(f, headers={"Cache-Control": "private, max-age=600"})
 
 
 @app.delete("/api/jobs/{jid}/clips/{cid}/studio/music")
@@ -1679,86 +1162,6 @@ def _channel_ok(body: dict):
             raise HTTPException(400, "Channel links must be from YouTube, Twitch or Kick.")
 
 
-@app.get("/api/admin/email-preview")
-def email_preview(request: Request, kind: str = "verify"):
-    """What account emails look like, for admins."""
-    from . import mailer
-    _admin(request)
-    if kind == "reset":
-        page = mailer.preview("Reset your password", "Someone asked to reset the password for this PeakCut account. If that was you, choose a new one below.",
-                              "Choose a new password", config.PUBLIC_URL + "/reset?t=example",
-                              "The link works for one hour. If you didn't ask for this, ignore this email and your password stays the same.")
-    else:
-        page = mailer.preview()
-    return HTMLResponse(page, headers={"Cache-Control": "no-store"})
-
-
-@app.post("/api/admin/test-email")
-def test_email(request: Request):
-    """Send the confirm-email template to the admin, to check the email service works."""
-    from . import mailer
-    me_ = _admin(request)
-    if not mailer.ready():
-        raise HTTPException(400, "No email service is set up yet. Add the PEAKCUT_SMTP settings to .env first.")
-    mailer.send(me_.email, "PeakCut test email", "Your emails are working",
-                "This is a test from your PeakCut server. Account emails like this one will now reach people.",
-                "Open PeakCut", config.PUBLIC_URL + "/app", "You can ignore this message.")
-    return {"sent_to": me_.email}
-
-
-@app.post("/api/feedback")
-def send_feedback(request: Request, body: dict = Body(...)):
-    from . import feedback
-    u = _me(request)
-    try:
-        auth.throttle("feedback:" + u.id, 10, 3600)
-        return feedback.submit(u.id, str(body.get("kind", "")), str(body.get("message", "")),
-                               str(body.get("page", "")), str(body.get("context", "")))
-    except auth.AuthError:
-        raise HTTPException(429, "You've sent a lot of messages in the last hour. Try again a bit later.")
-    except feedback.Refused as e:
-        raise HTTPException(400, str(e))
-
-
-@app.get("/api/admin/feedback")
-def admin_feedback(request: Request, status: str = ""):
-    from . import feedback
-    _admin(request)
-    return feedback.listing(status)
-
-
-@app.post("/api/admin/feedback/seen")
-def admin_feedback_seen(request: Request, body: dict = Body(...)):
-    """The admin has these messages on screen, so they stop counting as new."""
-    from . import feedback
-    _admin(request)
-    try:
-        return {"seen": feedback.mark_seen(body.get("ids"))}
-    except feedback.Refused as e:
-        raise HTTPException(400, str(e))
-
-
-@app.post("/api/admin/feedback/remove")
-def admin_feedback_remove(request: Request, body: dict = Body(...)):
-    from . import feedback
-    me_ = _admin(request)
-    try:
-        return {"removed": feedback.remove(body.get("ids"), me_.id)}
-    except feedback.Refused as e:
-        raise HTTPException(400, str(e))
-
-
-@app.post("/api/admin/feedback/{fid}")
-def admin_feedback_status(request: Request, fid: int, body: dict = Body(...)):
-    from . import feedback
-    _admin(request)
-    try:
-        feedback.set_status(fid, str(body.get("status", "")))
-    except feedback.Refused as e:
-        raise HTTPException(400, str(e))
-    return {"ok": True}
-
-
 @app.get("/api/notifications")
 def notifications_list():
     from . import notices
@@ -1772,22 +1175,13 @@ def notifications_read():
     return {"ok": True}
 
 
-@app.get("/api/me/photo")
-def my_photo(request: Request):
-    u = _me(request)
-    got = auth.photo(u.id) if u else None
-    if not got:
-        raise HTTPException(404)
-    return FileResponse(got[0], media_type=got[1], headers={"Cache-Control": "private, max-age=86400"})
-
-
 @app.get("/api/channel-preview")
-def channel_preview(request: Request, url: str = ""):
+def channel_preview(url: str = ""):
     url = url.strip()[:300]
     if not url or not media.site_allowed(live.normalize(url)):
         raise HTTPException(400, "Paste a YouTube, Twitch or Kick channel link.")
     try:
-        auth.throttle(f"chanprev:{_me(request).id}", 12, 60)
+        auth.throttle(f"chanprev:{ctx.uid()}", 12, 60)
     except auth.AuthError:
         raise HTTPException(429, "Too many lookups at once. Wait a moment.")
     try:
@@ -1801,129 +1195,6 @@ def channel_preview(request: Request, url: str = ""):
 
 
 # ================================================================ Live now: find a streamer, clip them 24/7
-@app.get("/api/discover/img")
-def discover_img(u: str = "", w: int = 160):
-    """Streamers' and campaigns' pictures, fetched from the platforms' own image servers only (discover.IMG_HOSTS)."""
-    try:
-        got = discover.image(u[:600], w)
-    except Exception:  # noqa: BLE001
-        got = None
-    if not got:
-        raise HTTPException(404)
-    return Response(got[0], media_type=got[1], headers={"Cache-Control": "private, max-age=" + ("240" if "previews-ttv" in u else "3600")})
-
-
-@app.get("/api/discover/live")
-def discover_live(lang: str = "en", kind: str = "gaming"):
-    _throttle("disc:" + ctx.uid(), 40, 60)
-    try:
-        return {"streams": discover.top_live(lang, kind), "langs": discover.LANGS}
-    except Exception:  # noqa: BLE001
-        raise HTTPException(503, "Couldn't reach Twitch just now. Try again in a minute.")
-
-
-@app.get("/api/discover/gta")
-def discover_gta():
-    _throttle("disc:" + ctx.uid(), 40, 60)
-    try:
-        return {"streams": discover.game_live()}
-    except Exception:  # noqa: BLE001
-        raise HTTPException(503, "Couldn't reach Twitch just now. Try again in a minute.")
-
-
-@app.get("/api/discover/famous")
-def discover_famous():
-    _throttle("disc:" + ctx.uid(), 40, 60)
-    try:
-        return {"streamers": discover.famous(), "groups": discover.GROUPS, "max_live": config.MAX_LIVE_PER_USER}
-    except Exception:  # noqa: BLE001
-        raise HTTPException(503, "Couldn't load the streamers just now. Try again in a minute.")
-
-
-@app.get("/api/discover/search")
-def discover_search(q: str = ""):
-    _throttle("dsearch:" + ctx.uid(), 30, 60, "Searching too fast. Wait a moment.")
-    try:
-        return {"results": _lookup(discover.search, q)}
-    except HTTPException:
-        raise
-    except Exception:  # noqa: BLE001
-        raise HTTPException(503, "Search isn't working just now. Try again in a minute.")
-
-
-@app.get("/api/rising")
-def rising_now():
-    """Your streamers' newest YouTube videos, the ones gaining views fastest first (studio/rising.py)."""
-    _throttle("rise:" + ctx.uid(), 30, 60)
-    done = {m.group(1) for j in jobs.list_jobs() if j.get("clips")
-            for m in [re.search(r"[?&]v=([\w-]{11})", str((j.get("source") or {}).get("url") or ""))] if m}
-    try:
-        return rising.mine(done)
-    except Exception:  # noqa: BLE001
-        raise HTTPException(503, "Couldn't reach YouTube just now. Try again in a minute.")
-
-
-@app.get("/api/campaigns")
-def campaign_list():
-    """Clipping campaigns to earn from (read from Content Rewards' public page, kept 30 minutes)."""
-    _throttle("camp:" + ctx.uid(), 30, 60)
-    try:
-        return {"campaigns": campaigns.listing(), "source": campaigns.SOURCE}
-    except Exception:  # noqa: BLE001
-        raise HTTPException(503, "Couldn't load the campaigns just now. Try again in a few minutes.")
-
-
-@app.get("/api/campaigns/{camp}")
-def campaign_one(camp: str):
-    """One campaign's brief: the full description, pay on each platform, and how much more there is after joining."""
-    _throttle("camp1:" + ctx.uid(), 60, 60)
-    try:
-        return campaigns.detail(camp)
-    except LookupError:
-        raise HTTPException(404, "That campaign isn't listed any more.")
-    except Exception:
-        raise HTTPException(503, "Couldn't load that campaign just now. Try again in a few minutes.")
-
-
-def _campaign_done(cid: str, c: dict, e: dict, added: list, what: str) -> dict:
-    if cid:
-        creators.log(cid, f"{what}: {e['name']}")
-    for x in creators.all_creators():          # running recordings follow from their next clip on
-        if x.get("campaign_use") == e["key"] or x["id"] == cid:
-            live.follow_campaign(x)
-    return {"creator": c, "campaign": e, "tags": added, "campaigns": creators.lib_all()}
-
-
-def _campaign_or_404(cid: str, key: str):
-    c = creators.get(cid) if cid else None
-    e = creators.campaign(c, key)
-    if not e:
-        raise HTTPException(404, "That campaign isn't in your campaigns any more.")
-    return c, e
-
-
-# ---- My campaigns: set up once, used by any streamer, video or recording
-def _usage() -> dict:
-    out = {}
-    for e in creators.lib_all():
-        out[e["key"]] = {"streamers": [], "videos": 0, "clips": 0, "posted": 0, "planned": 0}
-    for c in creators.all_creators():
-        for k in c.get("campaign_keys", []):
-            if k in out:
-                out[k]["streamers"].append({"id": c["id"], "name": c["name"], "use": c.get("campaign_use") == k})
-    for j in jobs.list_jobs():
-        u = out.get(j.get("campaign") or "")
-        if not u:
-            continue
-        u["videos"] += 1
-        for cl in j.get("clips", []):
-            if cl.get("status") != "done":
-                continue
-            u["clips"] += 1
-            st = [p.get("status") for p in (cl.get("posts") or {}).values()]
-            u["posted"] += "posted" in st
-            u["planned"] += any(x in ("scheduled", "posting") for x in st)
-    return out
 
 
 @app.get("/api/templates")
@@ -1952,7 +1223,7 @@ def _restyle():
     to be made in any video take it too."""
     for c in creators.all_creators():
         if live.active_for(c["id"]):
-            live.follow_campaign(creators.get(c["id"]))
+            live.follow_settings(creators.get(c["id"]))
     jobs.restyle()
 
 
@@ -2085,156 +1356,6 @@ def caption_font(name: str):
                         headers={"Cache-Control": "public, max-age=604800"})
 
 
-@app.get("/api/my-campaigns")
-def my_campaigns():
-    return {"campaigns": creators.lib_all(), "usage": _usage()}
-
-
-@app.post("/api/my-campaigns")
-def my_campaign_add(body: dict = Body(...)):
-    """A campaign joins My campaigns: a listed one by "id" (its name, link, pay and brief filled in), or one set up
-    by hand. It waits to be set up (logo, hashtags) before anything uses it."""
-    _throttle("ccamp:" + ctx.uid(), 60, 600)
-    entry = _listed_or_hand(body)
-    try:
-        e, tags = creators.lib_add(entry)
-    except ValueError as er:
-        raise HTTPException(400, str(er))
-    return _campaign_done("", None, e, tags, "Campaign added")
-
-
-@app.put("/api/my-campaigns/{key}")
-def my_campaign_edit(key: str, body: dict = Body(...)):
-    _throttle("ccamp:" + ctx.uid(), 60, 600)
-    try:
-        e, added = creators.lib_edit(key, body)
-    except KeyError:
-        raise HTTPException(404, "That campaign isn't in your campaigns any more.")
-    except ValueError as er:
-        raise HTTPException(400, str(er))
-    return _campaign_done("", None, e, added, "Campaign changed")
-
-
-@app.delete("/api/my-campaigns/{key}")
-def my_campaign_drop(key: str):
-    try:
-        e = creators.lib_drop(key)
-    except KeyError:
-        raise HTTPException(404, "That campaign isn't in your campaigns any more.")
-    return {"campaign": e, "campaigns": creators.lib_all()}
-
-
-def _listed_or_hand(body: dict) -> dict:
-    camp = str(body.get("id") or "")
-    if not camp:
-        return {k: body.get(k) for k in ("name", "url", "rate", "brief")}
-    try:
-        return campaigns.for_creator(camp)
-    except LookupError:
-        raise HTTPException(404, "That campaign isn't listed any more.")
-    except Exception:
-        raise HTTPException(503, "Couldn't load that campaign just now. Try again in a few minutes.")
-
-
-@app.post("/api/creators/{cid}/campaigns")
-def creator_campaign_add(cid: str, body: dict = Body(...)):
-    """Add a campaign to a creator; a creator can be clipped for several. With "id" it is a listed campaign and its
-    name, link, pay and brief are filled in; without, it is set up by hand (name, url, rate, brief). The hashtags
-    in the brief go onto every post."""
-    _throttle("ccamp:" + ctx.uid(), 60, 600)
-    if not creators.get(cid):
-        raise HTTPException(404, "No such streamer")
-    entry = _listed_or_hand(body)
-    try:
-        return _campaign_done(cid, *creators.add_campaign(cid, entry), "Campaign added")
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-
-
-@app.put("/api/creators/{cid}/campaigns/{key}")
-def creator_campaign_edit(cid: str, key: str, body: dict = Body(...)):
-    _throttle("ccamp:" + ctx.uid(), 60, 600)
-    try:
-        return _campaign_done(cid, *creators.edit_campaign(cid, key, body), "Campaign changed")
-    except KeyError:
-        raise HTTPException(404, "That campaign isn't on this streamer any more.")
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-
-
-@app.delete("/api/creators/{cid}/campaigns/{key}")
-def creator_campaign_drop(cid: str, key: str):
-    try:
-        c, e = creators.drop_campaign(cid, key)
-    except KeyError:
-        raise HTTPException(404, "That campaign isn't on this streamer any more.")
-    return _campaign_done(cid, c, e, [], "Campaign removed")
-
-
-@app.post("/api/my-campaigns/{key}/logo/brand")
-def my_campaign_logo_brand(key: str):
-    campaign_logo_brand("", key)
-    return creators.campaign(None, key)
-
-
-@app.post("/api/creators/{cid}/campaigns/{key}/logo/brand")
-def campaign_logo_brand(cid: str, key: str):
-    """Use the picture a listed campaign's brand shows on its page as that campaign's clip logo."""
-    _throttle("logo:" + ctx.uid(), 20, 600)
-    c, e = _campaign_or_404(cid, key)
-    try:
-        got = campaigns.brand_logo(e["id"]) if e["id"] else None
-    except Exception:
-        got = None
-    ext = {"image/webp": ".webp", "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif"}.get(got[1]) if got else None
-    if not ext or len(got[0]) > MAX_LOGO_MB * 1024 * 1024:
-        raise HTTPException(404, "This campaign has no brand picture to use. Upload the logo from its brief instead.")
-    name = f"logo-{key}{ext}"
-    (creators.lib_logo_dir() / name).write_bytes(got[0])
-    return creators.set_logo(cid, key, name)
-
-
-@app.post("/api/discover/follow")
-def discover_follow(body: dict = Body(...)):
-    """Clip this streamer 24/7: add them as a creator (or use the one already added) with auto-record on, and if
-    they are live right now, start recording straight away. With "record": false they are only added: nothing is
-    recorded and auto-record stays as it is, until the person says so."""
-    only_add = body.get("record") is False
-    _throttle("dfollow:" + ctx.uid(), 20, 600)
-    name = re.sub(r"\s+", " ", str(body.get("name") or "")).strip()[:60]
-    raw = body.get("channels")
-    if not name or not isinstance(raw, dict):
-        raise HTTPException(400, "Pick a streamer first.")
-    chs = {k: creators.channel_link(str(v).strip()[:300]) for k, v in raw.items() if k in creators.PLATFORMS and str(v or "").strip()}
-    if not chs:
-        raise HTTPException(400, "Pick a streamer first.")
-    _channel_ok({"channels": chs})
-    want = {u.rstrip("/").lower() for u in chs.values()}
-    mine = next((c for c in creators.all_creators() if want & {u.rstrip("/").lower() for u in c["channels"].values()}), None)
-    try:
-        if mine:
-            c = creators.update(mine["id"], {"channels": {**chs, **mine["channels"]}, **({} if only_add else {"auto_watch": True})})
-        else:
-            if len(creators.all_creators()) >= config.MAX_CREATORS:
-                raise HTTPException(400, f"This server allows {config.MAX_CREATORS} creators per account.")
-            first = chs.get(str(body.get("live_on") or "")) or next(iter(chs.values()))
-            c = creators.create({"name": name, "channels": chs, "channel": first, "auto_watch": not only_add})
-            creators.log(c["id"], "Added from the suggestions" if only_add else "Added from Live now: clipping 24/7 whenever they go live")
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-    profiles.refresh(c["id"], force=True)
-    s = live.active_for(c["id"])
-    if s:
-        s.settings = c
-    if only_add:
-        return {"creator": c, "existed": bool(mine), "recording": bool(s), "waiting_for": ""}
-    others = [x["name"] for x in creators.all_creators() if x["id"] != c["id"] and live.active_for(x["id"])]
-    waiting = others[0] if not s and len(others) >= config.MAX_LIVE_PER_USER else ""
-    if not s and not waiting:
-        live.check_now(c["id"])
-    return {"creator": c, "existed": bool(mine), "recording": bool(s), "waiting_for": waiting}
-
-
 @app.get("/api/creators/{cid}/avatar")
 def creator_avatar(cid: str, p: str = ""):
     c = creators.get(cid)
@@ -2246,81 +1367,6 @@ def creator_avatar(cid: str, p: str = ""):
     if not f.is_file() or prof.get("pic") not in ("image/jpeg", "image/png", "image/webp"):
         raise HTTPException(404)
     return FileResponse(f, media_type=prof["pic"], headers={"Cache-Control": "private, max-age=86400"})
-
-
-MAX_LOGO_MB = 25
-
-
-@app.post("/api/my-campaigns/{key}/logo")
-async def my_campaign_logo(key: str, file: UploadFile = File(...)):
-    await campaign_logo("", key, file)
-    return creators.campaign(None, key)
-
-
-@app.post("/api/creators/{cid}/campaigns/{key}/logo")
-async def campaign_logo(cid: str, key: str, file: UploadFile = File(...)):
-    """A campaign's logo: a picture, an animated GIF or a short video, put on every clip made for that campaign."""
-    _throttle("logo:" + ctx.uid(), 20, 600)
-    _campaign_or_404(cid, key)
-    ext = Path(file.filename or "").suffix.lower()
-    if ext not in creators.LOGO_TYPES:
-        raise HTTPException(400, "Upload a PNG, JPG, WebP or GIF picture, or an MP4, MOV or WebM video.")
-    dest = creators.lib_logo_dir() / f"logo-{key}{ext}"
-    tmp = dest.with_suffix(ext + ".part")
-    size = 0
-    try:
-        with tmp.open("wb") as f:
-            while chunk := await file.read(1 << 20):
-                size += len(chunk)
-                if size > MAX_LOGO_MB * 1024 * 1024:
-                    raise HTTPException(413, f"That logo is too big. The limit is {MAX_LOGO_MB} MB.")
-                f.write(chunk)
-        def picture(path):          # a logo has no sound: only ask whether ffmpeg can read a picture out of it
-            out = media.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
-                             "-of", "json", str(path)])
-            st = (json.loads(out).get("streams") or [{}])[0]
-            return {"width": int(st.get("width") or 0), "height": int(st.get("height") or 0)}
-        try:
-            meta = await run_in_threadpool(picture, tmp)
-        except Exception:  # noqa: BLE001
-            meta = {}
-        if not meta.get("width") or not meta.get("height"):
-            raise HTTPException(400, "That file couldn't be read as a picture or video. Try a PNG with a see-through background.")
-        tmp.replace(dest)
-    finally:
-        tmp.unlink(missing_ok=True)
-    c = creators.set_logo(cid, key, dest.name)
-    if cid:
-        creators.log(cid, f"Logo added to {creators.campaign(c, key)['name']}: it goes on that campaign's new clips")
-    return c
-
-
-@app.delete("/api/my-campaigns/{key}/logo")
-def my_campaign_logo_remove(key: str):
-    _campaign_or_404("", key)
-    creators.set_logo("", key, "")
-    return creators.campaign(None, key)
-
-
-@app.get("/api/my-campaigns/{key}/logo")
-def my_campaign_logo_file(key: str):
-    return campaign_logo_file("", key)
-
-
-@app.delete("/api/creators/{cid}/campaigns/{key}/logo")
-def campaign_logo_remove(cid: str, key: str):
-    _campaign_or_404(cid, key)
-    return creators.set_logo(cid, key, "")
-
-
-@app.get("/api/creators/{cid}/campaigns/{key}/logo")
-def campaign_logo_file(cid: str, key: str):
-    f = creators.logo_path(None, key)
-    if not f:
-        raise HTTPException(404)
-    kinds = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif",
-             ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm"}
-    return FileResponse(f, media_type=kinds.get(f.suffix.lower(), "application/octet-stream"), headers={"Cache-Control": "private, no-cache"})
 
 
 @app.get("/api/creators")
@@ -2352,7 +1398,7 @@ def edit_creator(cid: str, body: dict = Body(...)):
         raise HTTPException(404, "No such streamer")
     except ValueError as e:
         raise HTTPException(400, str(e))
-    live.follow_campaign(c)     # new settings and the campaign in use apply to the running recording straight away
+    live.follow_settings(c)     # new settings apply to the running recording straight away
     if "channels" in body or "channel" in body:
         profiles.refresh(cid, force=True)
     if body.get("auto_watch") and c.get("auto_watch") and not live.active_for(cid):
@@ -2362,7 +1408,6 @@ def edit_creator(cid: str, body: dict = Body(...)):
 
 @app.post("/api/creators/{cid}/live")
 def go_live(cid: str, body: dict = Body(default={})):
-    _need_verified()
     _need_ai()
     try:
         c = creators.get(cid)
@@ -2451,20 +1496,18 @@ def ai_usage():
 
 
 # ---------------------------------------------------------------- the AI key and model, set from the dashboard
-# Only the owner (or an admin, when accounts are on) reaches these. The key is never sent back to the page.
+# The key is never sent back to the page.
 def _ai_error(e) -> str:
     return safe.friendly(e, 300).replace(ai.key() or "\0", "<key>")
 
 
 @app.get("/api/ai")
-def ai_get(request: Request):
-    _admin(request)
+def ai_get():
     return ai.public()
 
 
 @app.put("/api/ai")
-def ai_put(request: Request, body: dict = Body(...)):
-    _admin(request)
+def ai_put(body: dict = Body(...)):
     k = body.get("key")
     try:
         out = ai.save(body.get("provider"), body.get("models"), body.get("base_url") or "",
@@ -2477,8 +1520,7 @@ def ai_put(request: Request, body: dict = Body(...)):
 
 
 @app.delete("/api/ai/key")
-def ai_remove_key(request: Request):
-    _admin(request)
+def ai_remove_key():
     out = ai.remove_key()
     usage.forget_all()
     ctx.bump()
@@ -2486,8 +1528,7 @@ def ai_remove_key(request: Request):
 
 
 @app.post("/api/ai/models")
-def ai_models(request: Request, body: dict = Body(default={})):
-    _admin(request)
+def ai_models(body: dict = Body(default={})):
     _throttle("aimodels:" + ctx.uid(), 30, 600)
     try:
         return {"models": ai.list_models(body.get("provider"), body.get("base_url"), body.get("key"))}
@@ -2500,8 +1541,7 @@ def ai_models(request: Request, body: dict = Body(default={})):
 
 
 @app.post("/api/ai/test")
-def ai_test(request: Request):
-    _admin(request)
+def ai_test():
     _throttle("aitest:" + ctx.uid(), 20, 600)
     try:
         return ai.test()
@@ -2512,7 +1552,6 @@ def ai_test(request: Request):
 
 
 # ---------------------------------------------------------------- speech models, one per spoken language
-# Only the owner (or an admin, when accounts are on) can download or delete them: they are shared by everyone here.
 def _speech_lang(lang: str) -> str:
     from . import fetch_model
     if not fetch_model.known(lang):
@@ -2521,8 +1560,7 @@ def _speech_lang(lang: str) -> str:
 
 
 @app.get("/api/speech")
-def speech_list(request: Request):
-    _admin(request)
+def speech_list():
     from . import fetch_model
     return {"models": [{"lang": k, "label": m[0], "size_mb": m[3], "credit": m[4], "state": fetch_model.status(k),
                         "percent": fetch_model.state[k]["percent"], "error": fetch_model.state[k]["error"],
@@ -2530,17 +1568,15 @@ def speech_list(request: Request):
 
 
 @app.post("/api/speech/{lang}")
-def speech_download(request: Request, lang: str):
-    _admin(request)
+def speech_download(lang: str):
     from . import fetch_model
     fetch_model.start(_speech_lang(lang))
     ctx.bump()
-    return speech_list(request)
+    return speech_list()
 
 
 @app.delete("/api/speech/{lang}")
-def speech_remove(request: Request, lang: str):
-    _admin(request)
+def speech_remove(lang: str):
     from . import fetch_model
     try:
         fetch_model.remove(_speech_lang(lang))
@@ -2549,23 +1585,7 @@ def speech_remove(request: Request, lang: str):
     except RuntimeError as e:
         raise HTTPException(409, str(e))
     ctx.bump()
-    return speech_list(request)
-
-
-@app.post("/webhooks/meta/deauthorize")
-@app.post("/webhooks/meta/data-deletion")
-async def meta_removal(request: Request):
-    """Meta calls this when someone removes PeakCut in Facebook, or asks for their data to be deleted: their
-    connected Instagram accounts are removed here, and a page tells them it was done."""
-    form = await request.form()
-    try:
-        fb_user = await run_in_threadpool(accounts.meta_user, str(form.get("signed_request", "")))
-    except ValueError:
-        return Response(status_code=400)
-    n = await run_in_threadpool(accounts.forget_facebook_user, fb_user)
-    code = hashlib.sha256(f"{fb_user}:{time.time()}".encode()).hexdigest()[:16]
-    print(f"meta removal: {n} Instagram account(s) removed, code {code}", flush=True)
-    return JSONResponse({"url": f"{config.PUBLIC_URL}/data-deletion?code={code}", "confirmation_code": code})
+    return speech_list()
 
 
 # ================================================================ posting, accounts, settings
@@ -2651,11 +1671,9 @@ def _back(**q):
 
 
 @app.get("/oauth/{platform}/start")
-def connect_start(request: Request, platform: str):
+def connect_start(platform: str):
     if platform not in accounts.PLATFORM_NAMES:
         raise HTTPException(404)
-    if not accounts.app_open(platform) and not getattr(_me(request), "is_admin", False):
-        return _back(connect_error=f"Connecting {accounts.PLATFORM_NAMES[platform]} isn't open to everyone here yet. An admin can open it in Settings, Connected apps.")
     try:
         return RedirectResponse(accounts.connect_url(platform), 303)
     except ValueError as e:
@@ -2706,20 +1724,18 @@ def public_clip(token: str):
 def _on_this_computer(request: Request) -> bool:
     """Is the person sitting at the computer PeakCut runs on? Only then can a folder window be opened for them."""
     host = request.client.host if request.client else ""
-    return host in ("127.0.0.1", "::1", "localhost") and not config.env("PEAKCUT_TRUST_PROXY")
+    return host in ("127.0.0.1", "::1", "localhost") and not request.headers.get("x-forwarded-for")
 
 
 @app.get("/api/storage")
 def storage_get(request: Request):
     from . import storage
-    _admin(request)
     return {**storage.info(_on_this_computer(request)), "keep_hours": jobs.keep_hours()}
 
 
 @app.put("/api/storage/keep")
-def storage_keep(request: Request, body: dict = Body(...)):
+def storage_keep(body: dict = Body(...)):
     """How long a finished video is kept whole once its clips are made (0: for good)."""
-    _admin(request)
     try:
         return {"keep_hours": jobs.set_keep_hours(body.get("hours"))}
     except (TypeError, ValueError) as e:
@@ -2742,7 +1758,6 @@ def job_slim(jid: str):
 @app.post("/api/storage/open")
 def storage_open(request: Request):
     from . import storage
-    _admin(request)
     if not _on_this_computer(request):
         raise HTTPException(400, "The folder can only be opened on the computer PeakCut runs on.")
     try:
@@ -2755,7 +1770,6 @@ def storage_open(request: Request):
 @app.post("/api/storage/pick")
 def storage_pick(request: Request):
     from . import storage
-    _admin(request)
     if not _on_this_computer(request):
         raise HTTPException(400, "Type the folder's path instead: a folder window can only be shown on the computer PeakCut runs on.")
     return {"path": storage.pick_folder()}
@@ -2764,7 +1778,6 @@ def storage_pick(request: Request):
 @app.put("/api/storage")
 def storage_put(request: Request, body: dict = Body(...)):
     from . import storage
-    _admin(request)
     try:
         if body.get("cancel"):
             storage.cancel_change()
@@ -2776,17 +1789,15 @@ def storage_put(request: Request, body: dict = Body(...)):
 
 
 @app.get("/api/apps")
-def apps_get(request: Request):
-    _admin(request)
+def apps_get():
     return accounts.apps_public()
 
 
 @app.put("/api/apps")
-def apps_put(request: Request, body: dict = Body(...)):
-    _admin(request)
+def apps_put(body: dict = Body(...)):
     try:
         return accounts.save_app(str(body.get("platform", "")), body.get("client_id"), body.get("client_secret"),
-                                 body.get("config_id"), body.get("open"))
+                                 body.get("config_id"))
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -2850,87 +1861,10 @@ def test_alert():
     return {"ok": True}
 
 
-# ================================================================ admin (only accounts marked as admin in the database)
-# The gate above already answers "not found" to everyone else; each route checks again so neither can be forgotten.
-def _uid_ok(uid: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9_]{6,40}", uid):
-        raise HTTPException(404)
-    return uid
-
-
-@app.get("/api/admin/overview")
-def admin_overview(request: Request):
-    _admin(request)
-    return admins.overview()
-
-
-@app.get("/api/admin/users")
-def admin_users(request: Request, q: str = "", show: str = "all", sort: str = "created_at", page: int = 1):
-    _admin(request)
-    return admins.user_list(q, show, sort, page)
-
-
-@app.get("/api/admin/users/{uid}")
-def admin_user(request: Request, uid: str):
-    _admin(request)
-    try:
-        return admins.user_detail(_uid_ok(uid))
-    except admins.Refused as e:
-        raise HTTPException(e.status, str(e))
-
-
-@app.post("/api/admin/users/{uid}/disabled")
-def admin_disable(request: Request, uid: str, body: dict = Body(...)):
-    me_ = _admin(request)
-    try:
-        return admins.set_disabled(me_, _uid_ok(uid), body.get("disabled"))
-    except admins.Refused as e:
-        raise HTTPException(e.status, str(e))
-
-
-@app.post("/api/admin/users/{uid}/delete")
-def admin_delete_user(request: Request, uid: str, body: dict = Body(...)):
-    me_ = _admin(request)
-    target = auth.get_user(_uid_ok(uid))
-    if not target:
-        raise HTTPException(404, "No such account")
-    if target.id == me_.id:
-        raise HTTPException(400, "You can't delete your own account from here.")
-    if str(body.get("confirm") or "").strip().lower() != target.email.lower():
-        raise HTTPException(400, "Type the account's email address exactly to confirm.")
-    try:
-        account.delete_account(target.id)
-    except account.Busy as e:
-        raise HTTPException(409, str(e))
-    with db.engine.begin() as c:
-        admins._log(c, me_.id, "delete", target.id, "account deleted")
-    return {"ok": True}
-
-
-def _wait_for_port(seconds: int = 40):
-    """After an update the old PeakCut is still closing: wait until its address is free."""
-    import socket
-    until = time.time() + seconds
-    while time.time() < until:
-        s = socket.socket(socket.AF_INET6 if ":" in config.HOST else socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            if os.name != "nt":
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind((config.HOST, config.PORT))
-            return
-        except OSError:
-            time.sleep(1)
-        finally:
-            s.close()
-
-
 def main():
-    if os.environ.pop("PEAKCUT_RESTARTING", ""):
-        _wait_for_port()
     print(f"\n  PeakCut is running:  {config.PUBLIC_URL}\n")
-    if not config.ACCOUNTS and (config.HTTPS or config.HOST not in ("127.0.0.1", "localhost", "::1")):
-        print("  Sign-in is off, so anyone who can reach this address can use PeakCut and its AI key.\n"
-              "  On a server other people can reach, set PEAKCUT_ACCOUNTS=1 in .env.\n", flush=True)
+    if config.HTTPS or config.HOST not in ("127.0.0.1", "localhost", "::1"):
+        print("  There is no sign-in: anyone who can reach this address can use PeakCut and its AI key.\n", flush=True)
     # https served by PeakCut itself (PEAKCUT_SSL_CERT and PEAKCUT_SSL_KEY): Meta only accepts https sign-in return
     # addresses, so a copy without a web server in front needs it to connect Instagram. Servers usually get https
     # from the web server in front instead.
@@ -2939,10 +1873,10 @@ def main():
         # restart by itself whenever the server code changes (pages in web/ never need a restart)
         uvicorn.run("studio.server:app", host=config.HOST, port=config.PORT, log_level="warning", backlog=4096, reload=True,
                     reload_dirs=[str(config.ROOT / "studio")], reload_includes=["*.py"],
-                    proxy_headers=_trust_proxy(), forwarded_allow_ips=list(_PROXY_CIDRS), **tls)
+                    proxy_headers=False, **tls)
         return
     uvicorn.run(app, host=config.HOST, port=config.PORT, log_level="warning", backlog=4096,
-                proxy_headers=_trust_proxy(), forwarded_allow_ips=list(_PROXY_CIDRS), **tls)
+                proxy_headers=False, **tls)
 
 
 if __name__ == "__main__":

@@ -1,13 +1,13 @@
-"""The app icon and the "updated" message. The icon is made in a throwaway folder, not on the real desktop."""
+"""The app icon. The icon is made in a throwaway folder, not on the real desktop."""
 import os, sys, tempfile
 from pathlib import Path
 
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-app-")
-os.environ.update(DATABASE_URL="", PEAKCUT_ACCOUNTS="0", PEAKCUT_PUBLIC_URL="http://127.0.0.1:8765", PEAKCUT_UPDATE_CHECK="0")
+os.environ.update(DATABASE_URL="", PEAKCUT_PUBLIC_URL="http://127.0.0.1:8765")
 sys.path.insert(0, ".")
 from fastapi.testclient import TestClient
 
-from studio import db as database, server, shortcut, updates
+from studio import db as database, server, shortcut
 
 database.init()
 fails = []
@@ -29,16 +29,6 @@ check("another computer can't make icons or close PeakCut",
       [away.post(p, headers=H).status_code in (403, 409) for p in ("/api/app/shortcut", "/api/app/quit")], [True, True])
 here = TestClient(server.app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 5000))
 check("a website can't close PeakCut", here.post("/api/app/quit", headers={"Origin": "https://evil.example"}).status_code, 403)
-
-updates.RUNNING = "a" * 40
-updates.note_version(used_before=False)
-check("a first install says nothing", updates.updated(), None)
-updates.RUNNING = "b" * 40
-updates.note_version(used_before=True)
-check("a new version is announced", (updates.updated() or {}).get("version"), "b" * 7)
-updates.note_version(used_before=True)
-check("and stays announced after another start", bool(updates.updated()), True)
-check("...and knows the version it came from, for See what's new", (updates.updated() or {}).get("since"), "a" * 7)
 
 print("ALL PASSED" if not fails else f"{len(fails)} FAILED")
 sys.exit(1 if fails else 0)

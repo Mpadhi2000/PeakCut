@@ -3,7 +3,8 @@ the list, or an AI that fails, leaves the usual look. No AI is called (it is sto
 import os, sys, tempfile
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-auto-"); os.environ["DATABASE_URL"] = ""
 sys.path.insert(0, ".")
-from studio import auth, autostyle, brain, ctx, db, jobs, templates   # noqa: E402
+from people import person
+from studio import autostyle, brain, ctx, db, jobs, templates   # noqa: E402
 db.init()
 fails = []
 
@@ -44,7 +45,7 @@ autostyle.pick("x", thumb=buf.getvalue())
 check("the picture is sent with the question", (seen["kw"].get("images") or [(b"", "")])[0][1] == "image/jpeg")
 
 # a video made with Auto: the usual look until the AI has picked, then the picked one, once
-u, _ = auth._create("auto@example.com", "A", password_hash="x")
+u = person("auto@example.com")
 with ctx.as_user(u.id):
     j = jobs.create({"type": "url", "url": "https://x"}, {"template": "auto"}, enqueue=False)
     o = j["options"]

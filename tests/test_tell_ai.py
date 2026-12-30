@@ -6,7 +6,8 @@ import os, sys, tempfile
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-ask-"); os.environ["DATABASE_URL"] = ""
 sys.path.insert(0, ".")
 import numpy as np   # noqa: E402
-from studio import auth, brain, ctx, db, jobs   # noqa: E402
+from people import person
+from studio import brain, ctx, db, jobs   # noqa: E402
 db.init()
 fails = []
 
@@ -50,7 +51,7 @@ check("...from its words when the AI can't be asked", brain.ask_count("3 clips o
 check("...and nothing when it doesn't say", brain.ask_count("the funny parts") is None and brain.ask_count("") is None)
 brain.ask_ai = fake
 
-u, _ = auth._create("ask@example.com", "A", password_hash="x")
+u = person("ask@example.com")
 with ctx.as_user(u.id):
     j = jobs.create({"type": "url", "url": "https://x"}, {"ask": "  every   goal  "}, enqueue=False)
     check("a video keeps its note, tidied", j["options"]["ask"] == "every goal")

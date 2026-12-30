@@ -5,7 +5,8 @@ import os, sys, tempfile
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-keep-"); os.environ["DATABASE_URL"] = ""
 sys.path.insert(0, ".")
 from pathlib import Path   # noqa: E402
-from studio import account, auth, config, creators, ctx, db, jobs, live, profiles   # noqa: E402
+from people import person
+from studio import account, config, creators, ctx, db, jobs, live, profiles   # noqa: E402
 db.init()
 fails = []
 
@@ -27,7 +28,7 @@ def video(creator=None, n=2):
     return j
 
 
-u, _ = auth._create("keep@example.com", "Keep", password_hash="x")
+u = person("keep@example.com")
 with ctx.as_user(u.id):
     # ---- a video goes, its clips stay
     j = video()

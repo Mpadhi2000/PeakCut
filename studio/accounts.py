@@ -24,7 +24,7 @@ _states: dict = {}   # one-time values for the connect redirects: state -> (user
 
 SECRET_KEYS = ("discord_webhook", "telegram_token")
 SETTING_DEFAULTS = {"discord_webhook": "", "telegram_token": "", "telegram_chat": "", "paused": False,
-                    "digest_hour": 8, "last_digest": "", "tour_done": False, "os_seen": False, "rated": False, "day_limit": 3}
+                    "digest_hour": 8, "last_digest": "", "tour_done": False, "day_limit": 3}
 
 YT_SCOPES = "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly"
 IG = "https://graph.instagram.com"
@@ -128,13 +128,6 @@ def ig_config() -> str:
     return str((_apps_saved().get("instagram") or {}).get("config") or config.env("PEAKCUT_IG_CONFIG_ID") or "").strip()
 
 
-def app_open(platform: str) -> bool:
-    """Is this platform's app open to everyone? Yes unless an admin unticked it: until a platform approves an app
-    only its testers can sign in, so ordinary users are then not offered a Connect button that would fail; admins
-    always see it to test."""
-    return bool((_apps_saved().get(APP_FOR[platform]) or {}).get("open", True))
-
-
 def can_connect(platform: str) -> bool:
     return all(app_keys(APP_FOR[platform]))
 
@@ -151,13 +144,13 @@ def apps_public() -> dict:
         out[platform] = {"ready": bool(cid and secret), "id_label": APPS[name][0], "secret_label": APPS[name][1],
                          "id_hint": cid[:6] + "…" if len(cid) > 10 else cid, "redirect": redirect_for(platform),
                          "https": config.PUBLIC_URL.startswith("https://"),
-                         "from_dashboard": bool((_apps_saved().get(name) or {}).get("id")), "open": app_open(platform)}
+                         "from_dashboard": bool((_apps_saved().get(name) or {}).get("id"))}
     out["instagram"].update(config_label="Login configuration ID (Facebook login, newer Meta apps)", facebook=bool(ig_config()),
                             config_hint=ig_config()[:6] + "…" if len(ig_config()) > 10 else ig_config())
     return out
 
 
-def save_app(platform: str, cid: str, secret: str, config_id=None, opened=None) -> dict:
+def save_app(platform: str, cid: str, secret: str, config_id=None) -> dict:
     """Save the server's app for a platform, from the dashboard. An empty secret keeps the saved one."""
     if platform not in APP_FOR:
         raise ValueError("Unknown platform.")
@@ -177,8 +170,7 @@ def save_app(platform: str, cid: str, secret: str, config_id=None, opened=None) 
         raise ValueError("The login configuration ID is only digits. Paste it exactly as Meta shows it.")
     with _lock:
         data = dict(_apps_saved())
-        was_open = (_apps_saved().get(name) or {}).get("open", True)
-        data[name] = {"id": cid, "secret": secret, "open": bool(opened) if opened is not None else was_open,
+        data[name] = {"id": cid, "secret": secret,
                       **({"config": cfg} if cfg and platform == "instagram" else {})}
         tmp = _apps_file().with_suffix(".tmp")
         tmp.write_text(json.dumps(data), encoding="utf-8")
@@ -310,7 +302,7 @@ def save_settings(patch: dict) -> dict:
         for k, v in patch.items():
             if k not in SETTING_DEFAULTS:
                 continue
-            if k in ("paused", "tour_done", "os_seen", "rated"):
+            if k in ("paused", "tour_done"):
                 v = bool(v)
             elif k == "digest_hour":
                 v = max(0, min(23, int(v)))
@@ -596,40 +588,6 @@ def _instagram_save_fb(token: str, ig_id: str, fb_user: str = "") -> dict:
            "fb_user": fb_user, "detail": {"BUSINESS": "Business account", "MEDIA_CREATOR": "Creator account"}.get(kind.upper(), "")}
     _put(acc)
     return acc
-
-
-def meta_user(signed_request: str) -> str:
-    """The Facebook user id inside a signed request from Meta (the removal and deletion callbacks), after checking
-    it was signed with this app's secret. Raises ValueError if it was not."""
-    try:
-        sig, payload = (signed_request or "").split(".", 1)
-        want = base64.urlsafe_b64encode(hmac.new(app_keys("instagram")[1].encode(), payload.encode(), hashlib.sha256).digest()).rstrip(b"=")
-        if not hmac.compare_digest(sig.encode(), want):
-            raise ValueError
-        data = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-        return str(data["user_id"])
-    except Exception:  # noqa: BLE001
-        raise ValueError("That request was not signed by Meta.") from None
-
-
-def forget_facebook_user(fb_user: str) -> int:
-    """Remove every Instagram account connected by this Facebook person, for whoever in PeakCut connected it."""
-    if not fb_user:
-        return 0
-    n = 0
-    users = config.DATA_DIR / "users"
-    for d in users.iterdir() if users.is_dir() else []:
-        f = d / "accounts" / "accounts.json"
-        try:
-            items = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        keep = [a for a in items if not (a.get("platform") == "instagram" and a.get("fb_user") == fb_user)]
-        if len(keep) != len(items):
-            with _lock:
-                f.write_text(json.dumps(keep, indent=1), encoding="utf-8")
-            n += len(items) - len(keep)
-    return n
 
 
 def _instagram_finish(code: str) -> dict:

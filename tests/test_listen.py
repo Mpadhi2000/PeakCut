@@ -4,7 +4,7 @@ sent and the local transcript is used. Chat speed counts on Kick too, and a jump
 own setting. Checked without the AI (its answers are stand-ins)."""
 import json, os, subprocess, sys, tempfile, time
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-listen-")
-os.environ.update(DATABASE_URL="", PEAKCUT_VERIFY_EMAIL="0", PEAKCUT_AI_PROVIDER="gemini", PEAKCUT_AI_BASE_URL="",
+os.environ.update(DATABASE_URL="", PEAKCUT_AI_PROVIDER="gemini", PEAKCUT_AI_BASE_URL="",
                   PEAKCUT_AI_MODELS="text-model", PEAKCUT_AI_AUDIO_MODELS="ear-model", PEAKCUT_AI_KEY="k" * 40, PEAKCUT_AI_KEY_FILE="",
                   PEAKCUT_AI_FIX_MODELS="cheap-model", PEAKCUT_AI_FIX_THINKING="minimal",
                   PEAKCUT_AI_TIMING_MODEL="timing-model", PEAKCUT_AI_INTERACTIONS="https://ai.example.com/interactions")

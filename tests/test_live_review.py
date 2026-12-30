@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 
 temp = Path(tempfile.mkdtemp(prefix="pc-review-"))
-os.environ.update(PEAKCUT_DATA=str(temp / "data"), DATABASE_URL="", PEAKCUT_ACCOUNTS="0", PEAKCUT_FETCH_MODEL="0",
+os.environ.update(PEAKCUT_DATA=str(temp / "data"), DATABASE_URL="", PEAKCUT_FETCH_MODEL="0",
                   PEAKCUT_UPDATE_CHECK="0")
 sys.path.insert(0, ".")
 from PIL import Image   # noqa: E402
@@ -114,7 +114,7 @@ with ctx.as_user(auth.local_user().id):
                         taken=[{"start": 100, "end": 130}])
     check("the pictures and what to look for reach the AI",
           len(sent[0][1]["images"]) == 2 and "boss fights" in sent[0][0])
-    check("a long wish does not push out the campaign's", "campaign wish" in sent[0][0])
+    check("a long wish does not push out the other one", "campaign wish" in sent[0][0])
     check("the AI is told what is already clipped", "100 to 130" in sent[0][0])
     answers([dict(good, score=99), dict(good, start=300, end=345)])
     got = brain.review_buffer([], 0, 600, [b"j"], min_len=30, usable=lambda s, e: s > 200)[0]

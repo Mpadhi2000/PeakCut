@@ -41,20 +41,19 @@ are there, and only then offer to delete the old folder. Never delete anything w
 | `skills/zernio-posting/SKILL.md` | How an AI agent posts PeakCut clips through Zernio |
 | `studio/jobs.py` | The video pipeline and the fair queue |
 | `studio/live.py` | Live recording and clipping |
-| `studio/transcribe.py`, `studio/asr_worker.py` | Speech to text, here or on a second machine, one model per spoken language |
+| `studio/transcribe.py` | Speech to text, one model per spoken language |
 | `studio/fetch_model.py` | The speech models (`MODELS`: one row per spoken language) and downloading them |
 | `tools/export_arabic_model.py` | How the Arabic model was converted for sherpa-onnx (run once, on Google Colab) |
 | `studio/render.py` | Cutting, layouts and captions (ffmpeg and Pillow) |
 | `studio/media.py` | Downloading (yt-dlp), probing, audio |
-| `studio/auth.py`, `studio/account.py`, `studio/admin.py` | Sign-in, deleting things, the admin dashboard |
-| `studio/db.py` | Database tables (SQLAlchemy core; SQLite or PostgreSQL) |
-| `web/index.html` | The whole signed-in app, one file, no build step |
+| `studio/auth.py`, `studio/account.py` | The one owner and how often things may be asked for; deleting things |
+| `studio/db.py` | Database tables (SQLAlchemy core, SQLite) |
+| `web/index.html` | The whole page, one file, no build step |
 
 ## Rules worth knowing
 
-- **Sign-in is off by default** (`config.ACCOUNTS`): every request then belongs to one built-in owner
-  (`auth.local_user()`). With `PEAKCUT_ACCOUNTS=1` it is a normal multi-user site. Both paths are tested.
-- **Who is asking** always comes from the session (`ctx.uid()`), never from the request body. Background threads
+- **There is no sign-in**: every request belongs to one built-in owner (`auth.local_user()`).
+- **Who is asking** always comes from `ctx.uid()`, never from the request body. Background threads
   set it themselves with `ctx.as_user(...)`.
 - **Anything that changes what a user sees must call `ctx.bump()`**. The page polls `/api/sync`, which answers
   from memory when that user's counter has not moved.
@@ -70,9 +69,6 @@ are there, and only then offer to delete the old folder. Never delete anything w
   step cannot open paths longer than 260 characters on Windows.
 - **Secrets** are read from the environment or from files named by `*_FILE` settings. Never write a key, a real
   address or a personal path into a tracked file.
-- **What's new**: for a release people will notice, rewrite `WN` in `web/index.html` (a short title and one plain
-  line each, with a small drawing from `WN_ART`), and set the same date in `WN_VER` and `config.RELEASE`. Everyone then
-  sees it once, and the "PeakCut is updated" banner's See what's new opens it.
 - **Pages** are plain HTML, CSS and JavaScript. Keep the existing palette, no shadows, and hover states that
   change colour only.
 - Comments and messages are written in plain language for people who do not program. Keep that tone.

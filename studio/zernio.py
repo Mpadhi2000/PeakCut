@@ -1,5 +1,4 @@
-"""Posting through Zernio (zernio.com), PeakCut's sponsor and the recommended way to post. Connecting each network
-with your own developer apps (accounts.py) stays available beside it.
+"""Posting through Zernio (zernio.com). Connecting each network with your own developer apps (accounts.py) stays available beside it.
 
 With Zernio, a person pastes one API key and posts to every account they connected on zernio.com (YouTube,
 Instagram, TikTok, X, LinkedIn, Threads), without registering any developer apps of their own. Nothing here is
@@ -39,23 +38,18 @@ def _saved() -> dict:
     return d if isinstance(d, dict) else {}
 
 
-def _env_key() -> str:
-    # the .env key is the server owner's: only used when sign-in is off and everything belongs to the owner
-    return "" if config.ACCOUNTS else config.zernio_env_key()
-
-
 def key() -> str:
-    """The signed-in person's Zernio key: the one they pasted, or else the owner's key from .env."""
+    """The Zernio key: the one pasted in Settings, or else the one from .env."""
     if not config.ZERNIO_ON:
         return ""
-    return str(_saved().get("key") or "").strip() or _env_key()
+    return str(_saved().get("key") or "").strip() or config.zernio_env_key()
 
 
 def status() -> dict:
     """For Settings: whether a key is set, where from, and its last four characters. Never the key itself."""
     k, saved = key(), str(_saved().get("key") or "")
     return {"on": config.ZERNIO_ON, "ready": bool(k), "from_env": bool(k) and not saved,
-            "hint": ("…" + k[-4:]) if len(k) >= 12 else ("saved" if k else ""), "link": config.ZERNIO_LINK,
+            "hint": ("…" + k[-4:]) if len(k) >= 12 else ("saved" if k else ""),
             "synced_at": _saved().get("synced_at") or 0,
             "accounts": sum(1 for a in accounts.list_accounts() if a.get("via") == "zernio")}
 

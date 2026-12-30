@@ -4,7 +4,8 @@ import os, sys, tempfile, time
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-sched-"); os.environ["DATABASE_URL"] = ""
 sys.path.insert(0, ".")
 from pathlib import Path
-from studio import accounts, auth, creators, ctx, db, jobs, posting
+from people import person
+from studio import accounts, creators, ctx, db, jobs, posting
 db.init()
 fails = []
 def check(n, ok, x=""):
@@ -16,7 +17,7 @@ def refused(f, *a):
         return True
     return False
 
-a, _ = auth._create("a@example.com", "A", password_hash="x"); b, _ = auth._create("b@example.com", "B", password_hash="x")
+a = person("a@example.com"); b = person("b@example.com")
 DAY = 86400
 with ctx.as_user(a.id):
     c = creators.create({"name": "Streamer"})

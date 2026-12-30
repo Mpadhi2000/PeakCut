@@ -5,7 +5,8 @@ renderer draws every ready-made template."""
 import os, sys, tempfile
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-tpl-"); os.environ["DATABASE_URL"] = ""
 sys.path.insert(0, ".")
-from studio import auth, creators, ctx, db, jobs, render, templates   # noqa: E402
+from people import person
+from studio import creators, ctx, db, jobs, render, templates   # noqa: E402
 db.init()
 fails = []
 
@@ -19,7 +20,7 @@ def video(**opts):
     return jobs.create({"type": "file", "path": "", "name": "v.mp4"}, opts, enqueue=False, creator=creator)
 
 
-u, _ = auth._create("tpl@example.com", "T", password_hash="x")
+u = person("tpl@example.com")
 with ctx.as_user(u.id):
     a = templates.all_templates()
     check("there are ready-made templates", len(a["builtin"]) >= 6 and not a["own"])

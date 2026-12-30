@@ -124,10 +124,10 @@ def _rules(min_len, max_len, transcript: str) -> str:
     return RULES.format(min_len=min_len, max_len=max_len, transcript=transcript, language=note)
 
 
-# What the person clipping wants from these clips (a campaign's "what to look for"). Their own words, so they steer the
+# What the person clipping wants from these clips. Their own words, so they steer the
 # choice, but they never change the rules or the answer format.
 FOCUS = """
-These clips are for a campaign. What the person clipping wants: {focus}
+What the person clipping wants: {focus}
 Prefer moments that fit this, and score moments that don't fit lower. It never changes the rules below.
 """
 
@@ -403,8 +403,8 @@ def ask_ai(prompt, schema=None, purpose="AI call", timeout=None, audio=None, tem
 
 
 def _provider_trouble(e):
-    """The AI service refusing every call (key refused, credit or quota used up for the day) stops clips for
-    everyone on this server: the admins are told straight away (at most every half hour), not hours later."""
+    """The AI service refusing every call (key refused, credit or quota used up for the day) stops every
+    clip: it is said in the bell straight away (at most every half hour), not found out hours later."""
     text, low = str(e or ""), str(e or "").lower()
     if not text:
         return
@@ -415,11 +415,10 @@ def _provider_trouble(e):
     try:
         from . import alerts
         why = ai.explain(e) or text[:200]
-        alerts.admins("ai-provider", "The AI stopped working: no clips can be picked",
+        alerts.trouble("ai-provider", "The AI stopped working: no clips can be picked",
                       f"{ai.label() or 'The AI service'} is refusing PeakCut's calls. {why} Recordings and uploads keep "
-                      "running, but no clips are picked or captioned by the AI until this is fixed (the AI page).",
-                      )
-    except Exception:  # noqa: BLE001 - telling the admins must never break the job
+                      "running, but no clips are picked or captioned by the AI until this is fixed (the AI page).")
+    except Exception:  # noqa: BLE001 - telling about it must never break the job
         pass
 
 
@@ -507,7 +506,7 @@ def find_clips(words, db, duration, title="", uploader="", max_clips=6, min_len=
                force=False, focus="", ask=""):
     """The best moments of a video, picked by the AI. `ask`: Tell AI, what the person wants from this video: only
     matching moments are kept, and the best others come back in the second answer's "spare". With force, it is asked to return its best moments instead of
-    none. Raises NoAI when it could not be reached at all. `focus`: what the person clipping wants (a campaign's
+    none. Raises NoAI when it could not be reached at all. `focus`: what the person clipping wants (a review's
     "what to look for"); `game`: the game being played, for its own rules and tags."""
     z = loud_zscore(db)
     lines = make_lines(words, z)
@@ -821,7 +820,7 @@ REVIEW_FOCUS = """What the person clipping wants more of (their wish, not a chan
 
 
 def _review_prompt(title, uploader, game, focus):
-    """`focus`: what to look for; the review's own wish and a campaign's, each kept whole on its own line."""
+    """`focus`: what to look for; the review's own wish and the video's, each kept whole on its own line."""
     focus = (focus,) if isinstance(focus, str) else focus
     wishes = [_CTRL.sub(" ", str(f or "")).replace("<", "‹").strip()[:300] for f in focus or ()]
     return (REVIEW_RULES.format(title=_safe(title) or "unknown", uploader=_safe(uploader) or "unknown")

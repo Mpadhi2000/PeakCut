@@ -1,16 +1,17 @@
-"""Deleting clips, videos, creators and accounts, bulk actions and the zip download. Runs against the code directly,
+"""Deleting clips, videos and creators, bulk actions and the zip download. Runs against the code directly,
 with its own empty data folder: nothing outside it is touched."""
 import os, sys, tempfile, zipfile
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-del-"); os.environ["DATABASE_URL"] = ""
 sys.path.insert(0, ".")
 from pathlib import Path
 import sqlalchemy as sa
-from studio import account, auth, config, creators, ctx, db, jobs
+from people import person
+from studio import account, config, creators, ctx, db, jobs
 db.init()
 fails = []
 def check(n, ok, x=""):
     print(("PASS " if ok else "FAIL ") + n + (f"  {x}" if x else "")); ok or fails.append(n)
-a, _ = auth._create("a@example.com", "A", password_hash="x"); b, _ = auth._create("b@example.com", "B", password_hash="x")
+a = person("a@example.com"); b = person("b@example.com")
 def video(creator=None, n=3, status="done"):
     j = jobs.create({"type": "file", "path": "", "name": "v.mp4"}, {}, enqueue=False, creator=creator)
     (Path(j["dir"]) / "clips").mkdir(parents=True, exist_ok=True)
@@ -58,23 +59,6 @@ with ctx.as_user(b.id):
 with ctx.as_user(a.id):
     r = account.delete_creator(c["id"])
     check("deleting a creator removes their videos and folder", r["ok"] and r["videos"] == 1 and not jobs.get(j2["id"]) and not creators.get(c["id"]) and not creators.root(c["id"]).exists(), str(r))
-    try:
-        account.delete_account(a.id); ok = False
-    except account.Busy: ok = True
-    check("an account with a video in progress is not deleted", ok)
-    j = jobs.get(j3["id"]); j["status"] = "done"; jobs.save(j)
-udir = config.user_dir(a.id)
-from studio import posting
-posting._posts.extend([{"id": "pa", "user": a.id, "status": "scheduled", "due_at": 0}, {"id": "pb", "user": b.id, "status": "scheduled", "due_at": 0}])
-check("the account is deleted", account.delete_account(a.id)["ok"] and auth.get_user(a.id) is None and not udir.exists())
-with db.engine.connect() as cn:
-    left = {t.name: cn.execute(sa.select(sa.func.count()).select_from(t).where(t.c.user_id == a.id)).scalar() for t in db.meta.sorted_tables if "user_id" in t.c}
-check("nothing of theirs is left in the database", not any(left.values()), str(left))
-check("the other account is untouched", auth.get_user(b.id) is not None and config.user_dir(b.id).exists())
-check("posts waiting for the deleted account are gone, the other account's stay",
-      [p["id"] for p in posting._posts] == ["pb"] and "pa" not in posting._FILE.read_text(encoding="utf-8"))
-a2, _ = auth._create("A@example.com", "A again", password_hash="x")
-check("the same email can sign up again afterwards, as a new account", a2.id != a.id)
 print("ALL PASSED" if not fails else f"{len(fails)} failed")
 import shutil; shutil.rmtree(os.environ["PEAKCUT_DATA"], ignore_errors=True)
 sys.exit(1 if fails else 0)

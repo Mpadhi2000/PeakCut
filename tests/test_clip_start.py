@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, ".")
 WORK = Path(tempfile.mkdtemp(prefix="pc-clipstart-"))
-os.environ.update(PEAKCUT_DATA=str(WORK), DATABASE_URL="", PEAKCUT_ACCOUNTS="0")
+os.environ.update(PEAKCUT_DATA=str(WORK), DATABASE_URL="")
 from studio import config, render, split  # noqa: E402
 
 fails = []

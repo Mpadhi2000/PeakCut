@@ -11,7 +11,7 @@ are on the plain clip's clock; everything laid over it (text layers, sound effec
 music) is on the finished clip's clock, as the Studio's timeline shows it. "range" is the part of that timeline
 exported: everything outside it is cut off.
 
-"over": the Studio draws the captions, the heading, pictures and the campaign's logo itself, on the finished clip's
+"over": the Studio draws the captions, the heading and pictures itself, on the finished clip's
 clock, over the clip's plain picture (its layer, <id>-raw.mp4): each is a layer of its own, and moving or trimming
 the video's pieces doesn't move or cut them."""
 import json
@@ -154,10 +154,10 @@ def clean(raw, clip, dur=None) -> dict:
         out.update(over=True, words=sorted(ws, key=lambda w: w["s"]),
                    hook={"text": " ".join(str(h.get("text", "")).split())[:60], "at": round(_num(h.get("at"), 0, TMAX, 0), 2),
                          "after": round(_num(h.get("after"), 0.5, 120, 4), 1)})
-    imgs = []                                      # pictures: an upload of this clip's, or the campaign's logo
+    imgs = []                                      # pictures: uploads of this clip's
     for im in (raw.get("images") if isinstance(raw.get("images"), list) else [])[:12]:
         f = str((im or {}).get("file", "")) if isinstance(im, dict) else ""
-        if f != "campaign" and not re.fullmatch(re.escape(str(clip.get("id", ""))) + r"\.img-[a-z0-9]{6,16}\.(png|jpe?g|webp|gif)", f):
+        if not re.fullmatch(re.escape(str(clip.get("id", ""))) + r"\.img-[a-z0-9]{6,16}\.(png|jpe?g|webp|gif)", f):
             continue
         a = round(_num(im.get("at"), 0, TMAX - 0.2, 0), 2)
         imgs.append({"file": f, "at": a, "dur": round(_num(im.get("dur"), 0.2, TMAX - a, 3), 2), "x": round(_num(im.get("x"), -50, 150, 50), 2),
@@ -482,7 +482,7 @@ def apply(job, clip, fresh=False):
     over_on = bool(st.get("over")) and bool(lay) and (d / lay).is_file()
     if st.get("over") and not over_on:
         raise RuntimeError("The clip's picture for the Studio isn't ready yet. Try again in a moment.")
-    b = d / lay if over_on else b                 # (over) the plain picture: no captions, heading or logo on it
+    b = d / lay if over_on else b                 # (over) the plain picture: no captions or heading on it
     dur = _dur(b, clip["end"] - clip["start"])
     segs = timeline(st.get("effects"), dur, st.get("cuts"), st.get("gaps"))
     rg = st.get("range")
@@ -577,7 +577,7 @@ def files_of(clip) -> list:
     """The Studio's own files for a clip (deleted with it)."""
     st = clip.get("studio") or {}
     return ([f"{clip['id']}.base.mp4"] + ([st["music_file"]] if st.get("music_file") else [])
-            + [im["file"] for im in st.get("images") or [] if im.get("file") != "campaign"]
+            + [im["file"] for im in st.get("images") or []]
             + [x["file"] for x in st.get("after") or []])
 
 
@@ -602,7 +602,7 @@ def _over(job, clip, st, segs, size, d, inputs):
     """(over) What the Studio draws over the plain picture: the frame, the pictures (as inputs), the captions and the
     heading (a subtitle file, with the heading's emoji as pictures). Adds the inputs; returns (graph parts, files made)."""
     import os
-    from . import config, jobs, render, templates
+    from . import config, render, templates
     W, H = size
     look = templates.clean_look(clip["look"]) if isinstance(clip.get("look"), dict) else templates.legacy(clip.get("style", "bounce"), clip.get("layout", "blur"))
     total = length(segs)
@@ -610,12 +610,8 @@ def _over(job, clip, st, segs, size, d, inputs):
     out, made = {"frame": look.get("frame")}, []
     imgs = []
     for im in st.get("images") or []:
-        if im["file"] == "campaign":
-            lg = jobs.campaign_extras(job).get("logo") or {}
-            f = Path(lg.get("path", "")) if lg else None
-        else:
-            f = d / im["file"]
-        if not f or not f.is_file() or im["at"] >= total:
+        f = d / im["file"]
+        if not f.is_file() or im["at"] >= total:
             continue
         ext = f.suffix.lower()
         inputs += (["-ignore_loop", "0"] if ext == ".gif" else ["-stream_loop", "-1"] if ext in (".mp4", ".mov", ".webm") else ["-loop", "1"]) + ["-i", str(f)]
@@ -631,7 +627,7 @@ def _over(job, clip, st, segs, size, d, inputs):
     hk = st.get("hook") or {}
     info = {"emoji": []}
     ass = render.build_ass(st.get("words") if look["cap"]["show"] else [], 0.0, total, hk.get("text", ""), look["cap"], clip.get("highlight_words", []),
-                           hook_y, cap_y, note="", info=info, show_hook=look["hook"]["show"] and bool(hk.get("text")),
+                           hook_y, cap_y, info=info, show_hook=look["hook"]["show"] and bool(hk.get("text")),
                            hook_look={**look["hook"], "after": hk.get("after", look["hook"].get("after", 4))}, script=lay.get("script") or "",
                            places=None, hook_at=float(hk.get("at") or 0))
     af = d / f"{clip['id']}.over.ass"
